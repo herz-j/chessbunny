@@ -1,0 +1,975 @@
+import { Chessground } from "chessground";
+import type { Api } from "chessground/api";
+import type { Key } from "chessground/types";
+import type { DrawShape } from "chessground/draw";
+import { Chess, type Square } from "chess.js";
+import { marked } from "marked";
+import "chessground/assets/chessground.base.css";
+import "chessground/assets/chessground.brown.css";
+import "chessground/assets/chessground.cburnett.css";
+import type { GameAnalysis, MoveAnalysis, PositionLine, SideSummary } from "../src/core/analysis.ts";
+import type { Game } from "../src/core/games.ts";
+import type { Score } from "../src/core/engine.ts";
+import type { Config } from "../src/core/config.ts";
+
+// ---------------- types & state ----------------
+
+type Color = "white" | "black";
+type ListItem = Omit<Game, "pgn"> & { userColor: Color | null; summary: { white: SideSummary; black: SideSummary } | null };
+interface Ply {
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  fen: string; // after
+}
+interface ChatMsg {
+  role: "user" | "assistant";
+  text: string;
+  tools: string[];
+  error?: string;
+  pending?: boolean;
+}
+
+const state = {
+  config: null as Config | null,
+  games: [] as ListItem[],
+  filter: "all",
+  game: null as Game | null,
+  userColor: null as Color | null,
+  analysis: null as GameAnalysis | null,
+  analysing: null as { done: number; total: number } | null,
+  startFen: new Chess().fen(),
+  plies: [] as Ply[],
+  ply: 0,
+  variation: null as { fromPly: number; moves: Ply[]; idx: number } | null,
+  orientation: "white" as Color,
+  live: null as { fen: string; lines: PositionLine[] } | null,
+  chats: new Map<string, { sessionId?: string; msgs: ChatMsg[] }>(),
+  chatBusy: false,
+};
+
+// ---------------- helpers ----------------
+
+const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, any> = {},
+  ...children: (Node | string | null | undefined | false)[]
+): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) (e as any)[k.toLowerCase()] = v;
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, String(v));
+  }
+  for (const c of children) if (c != null && c !== false) e.append(c);
+  return e;
+}
+
+async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) } });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  return data;
+}
+
+function status(msg: string) {
+  $("#status").textContent = msg;
+}
+
+function winPct(s: Score): number {
+  if (s.mate !== undefined) {
+    const side = s.mate === 0 ? (s.winner === "w" ? 1 : s.winner === "b" ? -1 : 0) : Math.sign(s.mate);
+    return 50 + 50 * side;
+  }
+  const cp = Math.max(-1000, Math.min(1000, s.cp));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
+}
+
+function fmtScore(s: Score): string {
+  if (s.mate !== undefined) return s.mate === 0 ? "#" : `#${s.mate}`;
+  const v = s.cp / 100;
+  return (v > 0 ? "+" : "") + v.toFixed(Math.abs(v) >= 10 ? 0 : 1);
+}
+
+const GLYPH: Record<string, string> = { inaccuracy: "?!", mistake: "?", blunder: "??" };
+const LABEL: Record<string, string> = {
+  best: "Best move",
+  excellent: "Excellent",
+  good: "Good",
+  inaccuracy: "Inaccuracy",
+  mistake: "Mistake",
+  blunder: "Blunder",
+  forced: "Only move",
+};
+
+function moveLabel(ply: number, san: string) {
+  const fen = ply === 1 ? state.startFen : state.plies[ply - 2]!.fen;
+  const [, turn, , , , num] = fen.split(" ");
+  return `${num}${turn === "w" ? "." : "..."} ${san}`;
+}
+
+function parsePgn(pgn: string) {
+  const chess = new Chess();
+  chess.loadPgn(pgn);
+  const hist = chess.history({ verbose: true });
+  state.startFen = hist[0]?.before ?? chess.fen();
+  state.plies = hist.map((m) => ({ san: m.san, uci: m.lan, from: m.from, to: m.to, fen: m.after }));
+}
+
+/** Play SAN moves from a FEN, returning plies (stops at the first illegal move). */
+function playLine(fen: string, sans: string[]): Ply[] {
+  const chess = new Chess(fen);
+  const out: Ply[] = [];
+  for (const s of sans) {
+    try {
+      const m = chess.move(s);
+      out.push({ san: m.san, uci: m.lan, from: m.from, to: m.to, fen: m.after });
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+// ---------------- current position ----------------
+
+function currentFen(): string {
+  const v = state.variation;
+  if (v && v.idx > 0) return v.moves[v.idx - 1]!.fen;
+  if (v) return v.fromPly === 0 ? state.startFen : state.plies[v.fromPly - 1]!.fen;
+  return state.ply === 0 ? state.startFen : state.plies[state.ply - 1]!.fen;
+}
+
+function currentLastMove(): [Key, Key] | undefined {
+  const v = state.variation;
+  const p = v && v.idx > 0 ? v.moves[v.idx - 1] : v ? state.plies[v.fromPly - 1] : state.plies[state.ply - 1];
+  return p ? [p.from as Key, p.to as Key] : undefined;
+}
+
+/** The stored (game-analysis) eval for the current game position, if any. */
+function storedScore(): Score | null {
+  const a = state.analysis;
+  if (!a || state.variation) return null;
+  if (state.ply === 0) return a.moves[0]?.evalBefore ?? null;
+  return a.moves[state.ply - 1]?.evalAfter ?? null;
+}
+
+const liveWanted = () => !!state.variation || ($("#opt-live") as HTMLInputElement).checked;
+
+// ---------------- board ----------------
+
+let cg: Api;
+let lastBoardFen: string | null = null;
+
+function legalDests(fen: string): Map<Key, Key[]> {
+  const chess = new Chess(fen);
+  const dests = new Map<Key, Key[]>();
+  for (const m of chess.moves({ verbose: true })) {
+    const list = dests.get(m.from as Key) ?? [];
+    list.push(m.to as Key);
+    dests.set(m.from as Key, list);
+  }
+  return dests;
+}
+
+function onUserMove(orig: Key, dest: Key) {
+  const fen = currentFen();
+  const chess = new Chess(fen);
+  const piece = chess.get(orig as Square);
+  const promo = piece?.type === "p" && (dest[1] === "8" || dest[1] === "1") ? "q" : undefined;
+  let m;
+  try {
+    m = chess.move({ from: orig, to: dest, promotion: promo });
+  } catch {
+    renderBoard();
+    return;
+  }
+  const ply: Ply = { san: m.san, uci: m.lan, from: m.from, to: m.to, fen: m.after };
+  const v = state.variation;
+  if (!v && state.plies[state.ply]?.uci === ply.uci) {
+    state.ply++; // played the game move: just step forward
+  } else if (v) {
+    if (v.moves[v.idx]?.uci === ply.uci) v.idx++;
+    else {
+      v.moves = [...v.moves.slice(0, v.idx), ply];
+      v.idx = v.moves.length;
+    }
+  } else {
+    state.variation = { fromPly: state.ply, moves: [ply], idx: 1 };
+  }
+  update();
+}
+
+function renderBoard() {
+  const fen = currentFen();
+  const chess = new Chess(fen);
+  const turn: Color = chess.turn() === "w" ? "white" : "black";
+  const shapes: DrawShape[] = [];
+  if (($("#opt-arrows") as HTMLInputElement).checked) {
+    const liveTop = state.live?.fen === fen ? state.live.lines[0] : undefined;
+    const bestUci = liveTop?.uci[0] ?? (!state.variation ? state.analysis?.moves[state.ply]?.best?.uci : undefined);
+    if (bestUci) shapes.push({ orig: bestUci.slice(0, 2) as Key, dest: bestUci.slice(2, 4) as Key, brush: "green" });
+  }
+  // Animate single steps only; jumps (opening a game, clicking a far-away move) render instantly.
+  const board = (f: string) => f.split(" ")[0];
+  const oneMove = (a: string, b: string) => new Chess(a).moves({ verbose: true }).some((m) => board(m.after) === board(b));
+  const prev = lastBoardFen;
+  lastBoardFen = fen;
+  const step = !!prev && (prev === fen || oneMove(prev, fen) || oneMove(fen, prev));
+  cg.set({ animation: { enabled: step } });
+  cg.set({
+    fen,
+    orientation: state.orientation,
+    turnColor: turn,
+    lastMove: currentLastMove(),
+    check: chess.inCheck() ? turn : false,
+    movable: { free: false, color: turn, dests: legalDests(fen), showDests: true },
+    drawable: { autoShapes: shapes },
+  });
+}
+
+function renderEvalBar() {
+  const fen = currentFen();
+  const live = state.live?.fen === fen ? state.live.lines[0]?.score : undefined;
+  const chess = new Chess(fen);
+  let score: Score | null = live ?? storedScore();
+  if (!score && chess.isCheckmate()) score = { mate: 0, winner: chess.turn() === "w" ? "b" : "w" };
+  if (!score && chess.isGameOver()) score = { cp: 0 };
+  const bar = $("#eval-bar");
+  bar.classList.toggle("flipped", state.orientation === "black");
+  const pct = score ? winPct(score) : 50;
+  // The white fill is anchored at White's side (bottom, or top when flipped); its size is White's share.
+  ($("#eval-fill") as HTMLElement).style.height = `${pct}%`;
+  const t = $("#eval-text");
+  t.textContent = score ? fmtScore(score) : "";
+  const whiteAhead = pct >= 50;
+  // Put the number on the side that is ahead, inside its colour.
+  const atBottom = whiteAhead === (state.orientation === "white");
+  t.classList.toggle("top", !atBottom);
+  t.style.color = whiteAhead ? "#333" : "#ddd";
+}
+
+// ---------------- live engine ----------------
+
+let liveReq = 0;
+let liveTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleLive() {
+  clearTimeout(liveTimer);
+  if (!liveWanted()) {
+    state.live = null;
+    renderEngineLines();
+    return;
+  }
+  const fen = currentFen();
+  if (state.live?.fen === fen) return;
+  liveTimer = setTimeout(async () => {
+    const req = ++liveReq;
+    $("#engine-lines").replaceChildren(el("div", { class: "muted small" }, "Stockfish thinking…"));
+    try {
+      const r = await api<{ fen: string; lines: PositionLine[] }>("/api/eval", { method: "POST", body: JSON.stringify({ fen, multipv: 3, depth: 18 }) });
+      if (req !== liveReq) return;
+      state.live = r;
+      renderBoard();
+      renderEvalBar();
+      renderEngineLines();
+    } catch (e) {
+      if (req === liveReq) $("#engine-lines").replaceChildren(el("div", { class: "c-blunder small" }, String((e as Error).message)));
+    }
+  }, 120);
+}
+
+function renderEngineLines() {
+  const box = $("#engine-lines");
+  const fen = currentFen();
+  if (!state.live || state.live.fen !== fen) {
+    if (!liveWanted()) box.replaceChildren();
+    return;
+  }
+  if (!state.live.lines.length) {
+    box.replaceChildren(el("div", { class: "muted small" }, "Game over."));
+    return;
+  }
+  box.replaceChildren(
+    ...state.live.lines.map((l) =>
+      el(
+        "div",
+        { class: "line", title: "Click to play this line on the board", onClick: () => startVariationLine(fen, l.san) },
+        el("span", { class: "score" }, l.scoreText),
+        el("span", { class: "muted small" }, `d${l.depth}`),
+        el("span", {}, l.san.join(" ")),
+      ),
+    ),
+  );
+}
+
+/** Enter (or extend) a variation from the current position with a list of SAN moves, showing the first one. */
+function startVariationLine(fromFen: string, sans: string[]) {
+  const line = playLine(fromFen, sans);
+  if (!line.length) return;
+  const v = state.variation;
+  if (v) {
+    v.moves = [...v.moves.slice(0, v.idx), ...line];
+    v.idx++;
+  } else {
+    state.variation = { fromPly: state.ply, moves: line, idx: 1 };
+  }
+  update();
+}
+
+/** Show an alternative to the game move at `ply` (i.e. from the position before it). */
+function showAlternative(ply: number, sans: string[]) {
+  const fromPly = ply - 1;
+  const fen = fromPly === 0 ? state.startFen : state.plies[fromPly - 1]!.fen;
+  const line = playLine(fen, sans);
+  if (!line.length) return;
+  state.variation = { fromPly, moves: line, idx: 1 };
+  update();
+}
+
+function renderVariationBar() {
+  const bar = $("#variation-bar");
+  const v = state.variation;
+  bar.hidden = !v;
+  if (!v) return;
+  const base = v.fromPly === 0 ? "start" : moveLabel(v.fromPly, state.plies[v.fromPly - 1]!.san);
+  const parts: (Node | string)[] = [el("span", { class: "muted small" }, `Variation after ${base}:`)];
+  v.moves.forEach((m, i) => {
+    const absPly = v.fromPly + i + 1;
+    const prefix = absPly % 2 === 1 || i === 0 ? moveLabel(absPly, "").trim() + " " : "";
+    parts.push(el("span", { class: "vmove" + (i + 1 === v.idx ? " current" : ""), onClick: () => ((v.idx = i + 1), update()) }, prefix + m.san));
+  });
+  parts.push(el("span", { class: "spacer" }), el("button", { class: "small", onClick: exitVariation }, "Back to game"));
+  bar.replaceChildren(...parts);
+}
+
+function exitVariation() {
+  if (!state.variation) return;
+  state.ply = state.variation.fromPly;
+  state.variation = null;
+  update();
+}
+
+// ---------------- navigation ----------------
+
+function nav(dir: "start" | "prev" | "next" | "end") {
+  const v = state.variation;
+  if (v) {
+    if (dir === "prev") v.idx > 0 ? v.idx-- : exitVariation();
+    else if (dir === "next") v.idx = Math.min(v.moves.length, v.idx + 1);
+    else if (dir === "end") v.idx = v.moves.length;
+    else return exitVariation();
+    if (state.variation) update();
+    return;
+  }
+  const n = state.plies.length;
+  state.ply = dir === "start" ? 0 : dir === "end" ? n : dir === "prev" ? Math.max(0, state.ply - 1) : Math.min(n, state.ply + 1);
+  update();
+}
+
+function goPly(ply: number) {
+  state.variation = null;
+  state.ply = Math.max(0, Math.min(state.plies.length, ply));
+  update();
+}
+
+// ---------------- game drawer ----------------
+
+const drawerOpen = () => $("#drawer").classList.contains("open");
+
+function setDrawer(open: boolean) {
+  const d = $("#drawer");
+  d.classList.toggle("open", open);
+  d.inert = !open;
+  $("#drawer-backdrop").hidden = !open;
+  $("#btn-menu").setAttribute("aria-expanded", String(open));
+  if (open) (d.querySelector("#game-list li.active") ?? d.querySelector("#game-list li"))?.scrollIntoView({ block: "nearest" });
+}
+
+// ---------------- game list ----------------
+
+function outcome(g: ListItem): "win" | "loss" | "draw" | null {
+  if (!g.userColor || g.result === "*") return null;
+  if (g.result === "1/2-1/2") return "draw";
+  return (g.userColor === "white") === (g.result === "1-0") ? "win" : "loss";
+}
+
+function renderGameList() {
+  const ul = $("#game-list");
+  const games = state.games.filter((g) => state.filter === "all" || g.source === state.filter);
+  if (!games.length) {
+    ul.replaceChildren(
+      el("li", { class: "empty" }, state.games.length ? "No games from this source." : "No games yet. Set your usernames in Settings and click “Fetch games”, or import a PGN."),
+    );
+    return;
+  }
+  ul.replaceChildren(
+    ...games.map((g) => {
+      const o = outcome(g);
+      const opp = g.userColor === "white" ? g.black : g.userColor === "black" ? g.white : null;
+      const title = opp ? `vs ${opp.name}${opp.rating ? ` (${opp.rating})` : ""}` : `${g.white.name} – ${g.black.name}`;
+      const acc = g.summary && g.userColor ? `${g.summary[g.userColor].accuracy}%` : g.summary ? "✓" : "";
+      const src = g.source === "chesscom" ? "Chess.com" : g.source === "lichess" ? "Lichess" : "PGN";
+      return el(
+        "li",
+        { class: state.game?.id === g.id ? "active" : "", onClick: () => openGame(g.id), title: g.opening ?? "" },
+        el("span", { class: `res ${o ?? "draw"}` }, o === "win" ? "W" : o === "loss" ? "L" : o === "draw" ? "½" : g.result === "*" ? "…" : g.result.replace("1/2-1/2", "½")),
+        el("span", { class: "opp" }, (g.userColor ? (g.userColor === "white" ? "⚪ " : "⚫ ") : "") + title),
+        el("span", { class: "acc", title: "Your accuracy" }, acc),
+        el("span", { class: "meta" }, `${g.date.slice(0, 10)} · ${src} · ${g.speed ?? g.timeControl ?? ""}${g.opening ? " · " + g.opening : ""}`),
+      );
+    }),
+  );
+}
+
+async function loadGames() {
+  state.games = await api<ListItem[]>("/api/games");
+  renderGameList();
+}
+
+// ---------------- game view ----------------
+
+async function openGame(id: string, ply = 0) {
+  const r = await api<{ game: Game; userColor: Color | null; analysis: GameAnalysis | null }>(`/api/games/${encodeURIComponent(id)}`);
+  state.game = r.game;
+  state.userColor = r.userColor;
+  state.analysis = r.analysis;
+  state.analysing = null;
+  state.variation = null;
+  state.live = null;
+  try {
+    parsePgn(r.game.pgn);
+  } catch (e) {
+    status(`Could not parse PGN: ${(e as Error).message}`);
+    state.plies = [];
+  }
+  setDrawer(false);
+  state.orientation = r.userColor ?? "white";
+  state.ply = Math.min(ply, state.plies.length);
+  renderGameList();
+  update();
+  renderChat();
+  if (!state.analysis) startAnalysis(false);
+}
+
+let analysisSource: EventSource | null = null;
+
+function startAnalysis(force: boolean) {
+  const g = state.game;
+  if (!g) return;
+  analysisSource?.close();
+  state.analysing = { done: 0, total: state.plies.length + 1 };
+  renderSummary();
+  const es = new EventSource(`/api/games/${encodeURIComponent(g.id)}/analyse${force ? "?force=1" : ""}`);
+  analysisSource = es;
+  es.addEventListener("progress", (e) => {
+    if (state.game?.id !== g.id) return;
+    state.analysing = JSON.parse((e as MessageEvent).data);
+    renderSummary();
+  });
+  es.addEventListener("done", (e) => {
+    es.close();
+    const a = JSON.parse((e as MessageEvent).data) as GameAnalysis;
+    const item = state.games.find((x) => x.id === a.gameId);
+    if (item) item.summary = a.summary;
+    renderGameList();
+    if (state.game?.id !== g.id) return;
+    state.analysis = a;
+    state.analysing = null;
+    update();
+  });
+  es.addEventListener("error", (e) => {
+    es.close();
+    const data = (e as MessageEvent).data;
+    if (state.game?.id === g.id) {
+      state.analysing = null;
+      renderSummary();
+      if (data) status(`Analysis failed: ${JSON.parse(data).message}`);
+    }
+  });
+}
+
+function renderHead() {
+  const g = state.game;
+  const head = $("#game-head");
+  if (!g) {
+    head.replaceChildren(el("span", { class: "muted" }, "Open the ☰ menu to pick a game."));
+    return;
+  }
+  const date = new Date(g.date).toLocaleString();
+  head.replaceChildren(
+    el("span", {}, el("strong", {}, `${g.white.name} – ${g.black.name}`), el("span", { class: "muted" }, `  ${g.result}`)),
+    el("span", { class: "muted small" }, `${g.opening ?? ""}${g.opening ? " · " : ""}${date}${g.url ? " · " : ""}`, g.url ? el("a", { href: g.url, target: "_blank", rel: "noreferrer" }, "open on site") : ""),
+  );
+}
+
+function renderSummary() {
+  const box = $("#summary");
+  const g = state.game;
+  if (!g) {
+    box.replaceChildren(el("span", { class: "muted" }, "No game selected."));
+    return;
+  }
+  const a = state.analysis;
+  const rows: Node[] = [];
+  if (a) {
+    const hdr = ["", "Accuracy", "?!", "?", "??"].map((h, i) =>
+      el("span", { class: "h " + (i === 2 ? "c-inaccuracy" : i === 3 ? "c-mistake" : i === 4 ? "c-blunder" : "") }, h),
+    );
+    const side = (c: Color) => {
+      const p = c === "white" ? g.white : g.black;
+      const s = a.summary[c];
+      return [
+        el("span", {}, `${c === "white" ? "⚪" : "⚫"} ${p.name}${p.rating ? ` (${p.rating})` : ""}${state.userColor === c ? " · you" : ""}`),
+        el("strong", {}, `${s.accuracy}%`),
+        el("span", { class: "c-inaccuracy" }, String(s.inaccuracies)),
+        el("span", { class: "c-mistake" }, String(s.mistakes)),
+        el("span", { class: "c-blunder" }, String(s.blunders)),
+      ];
+    };
+    rows.push(el("div", { class: "players" }, ...hdr, ...side("white"), ...side("black")));
+    rows.push(
+      el(
+        "div",
+        { class: "muted small", style: "margin-top:6px;display:flex;gap:8px;align-items:center" },
+        `${a.engine}, depth ${a.depth}`,
+        el("button", { class: "small", onClick: () => startAnalysis(true), disabled: !!state.analysing }, "Re-analyse"),
+      ),
+    );
+  } else if (state.analysing) {
+    const { done, total } = state.analysing;
+    rows.push(
+      el("div", {}, `Stockfish is analysing… ${done}/${total} positions`),
+      el("div", { class: "progress" }, el("div", { style: `width:${(100 * done) / Math.max(1, total)}%` })),
+    );
+  } else {
+    rows.push(el("button", { class: "primary", onClick: () => startAnalysis(false) }, "Analyse with Stockfish"));
+  }
+  box.replaceChildren(...rows);
+}
+
+function renderGraph() {
+  const box = $("#graph");
+  const a = state.analysis;
+  if (!a || !a.moves.length) {
+    box.replaceChildren();
+    return;
+  }
+  const n = a.moves.length;
+  const wins = [a.moves[0]!.winBefore, ...a.moves.map((m) => m.winAfter)];
+  const pts = wins.map((w, i) => `${i},${(100 - w).toFixed(1)}`).join(" ");
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${n} 100`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  const mk = (tag: string, attrs: Record<string, string | number>) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    svg.append(e);
+    return e;
+  };
+  mk("polygon", { points: `0,100 ${pts} ${n},100`, fill: "#eeeae4" });
+  mk("line", { x1: 0, x2: n, y1: 50, y2: 50, stroke: "#888", "stroke-width": 1, "vector-effect": "non-scaling-stroke", "stroke-dasharray": "3 3" });
+  for (const m of a.moves) {
+    const c = m.classification === "blunder" ? "#e5534b" : m.classification === "mistake" ? "#e69a3c" : m.classification === "inaccuracy" ? "#e6c74c" : null;
+    if (c) mk("line", { x1: m.ply, x2: m.ply, y1: 0, y2: 100, stroke: c, "stroke-width": 2, "vector-effect": "non-scaling-stroke", opacity: 0.8 });
+  }
+  const cur = state.variation ? state.variation.fromPly : state.ply;
+  mk("line", { x1: cur, x2: cur, y1: 0, y2: 100, stroke: "#5b9bd5", "stroke-width": 2, "vector-effect": "non-scaling-stroke" });
+  svg.addEventListener("click", (e) => {
+    const r = svg.getBoundingClientRect();
+    goPly(Math.round(((e.clientX - r.left) / r.width) * n));
+  });
+  box.replaceChildren(svg);
+}
+
+function renderMoves() {
+  const box = $("#moves");
+  const a = state.analysis;
+  const cells: Node[] = [];
+  const startBlack = state.startFen.split(" ")[1] === "b";
+  const firstNum = Number(state.startFen.split(" ")[5]);
+  const curPly = state.variation ? state.variation.fromPly : state.ply;
+  let current: HTMLElement | null = null;
+  const cell = (i: number) => {
+    const p = state.plies[i]!;
+    const cls = a?.moves[i]?.classification;
+    const span = el(
+      "span",
+      { class: "mv" + (i + 1 === curPly ? " current" : ""), onClick: () => goPly(i + 1) },
+      p.san,
+      cls && GLYPH[cls] ? el("span", { class: `glyph c-${cls}` }, GLYPH[cls]) : "",
+    );
+    if (i + 1 === curPly) current = span;
+    return span;
+  };
+  let i = 0;
+  let num = firstNum;
+  if (startBlack && state.plies.length) {
+    cells.push(el("span", { class: "num" }, `${num}`), el("span", { class: "mv" }, "…"), cell(0));
+    i = 1;
+    num++;
+  }
+  for (; i < state.plies.length; i += 2, num++) {
+    cells.push(el("span", { class: "num" }, `${num}`), cell(i), i + 1 < state.plies.length ? cell(i + 1) : el("span"));
+  }
+  box.replaceChildren(...cells);
+  // Scroll only the move list (scrollIntoView would also scroll the board column).
+  const cur = current as HTMLElement | null;
+  if (cur) {
+    const top = cur.offsetTop;
+    if (top < box.scrollTop || top + cur.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = top - box.clientHeight / 2;
+  }
+}
+
+function renderMoveInfo() {
+  const box = $("#move-info");
+  const a = state.analysis;
+  if (state.variation || state.ply === 0 || !a) {
+    box.replaceChildren(
+      el("span", { class: "muted small" }, state.variation ? "Exploring a side line. Ask the coach about it, or go back to the game." : a ? "Use ← → or click moves. Drag pieces to try your own ideas." : ""),
+    );
+    return;
+  }
+  const m: MoveAnalysis = a.moves[state.ply - 1]!;
+  const lost = m.winLoss >= 1 ? ` (−${m.winLoss.toFixed(0)}% win chance)` : "";
+  const parts: (Node | string)[] = [
+    el("div", { class: "title" }, `${moveLabel(m.ply, m.san)}  `, el("span", { class: `c-${m.classification}` }, LABEL[m.classification] ?? m.classification), el("span", { class: "muted" }, lost)),
+    el("div", { class: "muted small" }, `Eval ${fmtScore(m.evalBefore)} → ${fmtScore(m.evalAfter)}${m.tags.includes("missed-mate") ? " · missed a forced mate" : ""}${m.tags.includes("allows-mate") ? " · allows a forced mate" : ""}${m.clock ? ` · clock ${m.clock}` : ""}`),
+  ];
+  if (m.best && m.best.uci !== m.uci && ["inaccuracy", "mistake", "blunder", "good"].includes(m.classification)) {
+    parts.push(
+      el(
+        "div",
+        {},
+        "Best was ",
+        el("button", { class: "linebtn", onClick: () => showAlternative(m.ply, m.best!.line), title: "Show the engine line on the board" }, m.best.san),
+        el("span", { class: "muted small" }, `  ${m.best.line.slice(1, 7).join(" ")}`),
+      ),
+    );
+  }
+  if (m.lineAfter.length && ["inaccuracy", "mistake", "blunder"].includes(m.classification)) {
+    parts.push(
+      el(
+        "div",
+        {},
+        "Punishment: ",
+        el("button", { class: "linebtn", onClick: () => startVariationLine(currentFen(), m.lineAfter), title: "Show on the board" }, m.lineAfter.slice(0, 6).join(" ")),
+      ),
+    );
+  }
+  box.replaceChildren(...parts);
+}
+
+function update() {
+  // Keep game + ply in the URL so a reload (or bookmark) returns to the same position.
+  if (state.game) history.replaceState(null, "", `#${encodeURIComponent(state.game.id)}@${state.variation ? state.variation.fromPly : state.ply}`);
+  renderHead();
+  renderBoard();
+  renderEvalBar();
+  renderVariationBar();
+  renderSummary();
+  renderGraph();
+  renderMoves();
+  renderMoveInfo();
+  if (state.live && state.live.fen !== currentFen()) state.live = null;
+  renderEngineLines();
+  scheduleLive();
+}
+
+// ---------------- chat ----------------
+
+marked.use({
+  renderer: {
+    // Never render raw HTML from model output.
+    html: ({ text }) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;"),
+  },
+});
+
+function chatFor(id: string) {
+  let c = state.chats.get(id);
+  if (!c) state.chats.set(id, (c = { msgs: [] }));
+  return c;
+}
+
+function renderChat() {
+  const log = $("#chat-log");
+  const g = state.game;
+  if (!g) {
+    log.replaceChildren(el("div", { class: "muted small" }, "Open a game to talk about it."));
+    return;
+  }
+  const c = chatFor(g.id);
+  if (!c.msgs.length) {
+    log.replaceChildren(
+      el(
+        "div",
+        { class: "muted small" },
+        "Ask the coach anything about this game. It sees the Stockfish review and the position on the board, and can run the engine itself. Runs `claude -p` on your machine, using your Claude subscription.",
+      ),
+    );
+    return;
+  }
+  log.replaceChildren(
+    ...c.msgs.map((m) => {
+      if (m.role === "user") return el("div", { class: "msg user" }, m.text);
+      const body = el("div", { class: "md" + (m.pending ? " typing" : "") });
+      body.innerHTML = marked.parse(m.text || (m.pending ? "" : "…"), { async: false }) as string;
+      return el(
+        "div",
+        { class: "msg assistant" },
+        m.tools.length ? el("div", { class: "tools" }, m.tools.map((t) => `⚙ ${t}`).join("  ")) : "",
+        body,
+        m.error ? el("div", { class: "err small" }, m.error) : "",
+      );
+    }),
+  );
+  log.scrollTop = log.scrollHeight;
+}
+
+async function ask(question: string) {
+  const g = state.game;
+  if (!g || state.chatBusy || !question.trim()) return;
+  const c = chatFor(g.id);
+  const v = state.variation;
+  c.msgs.push({ role: "user", text: question, tools: [] });
+  const reply: ChatMsg = { role: "assistant", text: "", tools: [], pending: true };
+  c.msgs.push(reply);
+  state.chatBusy = true;
+  setChatBusy(true);
+  renderChat();
+  try {
+    const res = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gameId: g.id,
+        question,
+        sessionId: c.sessionId,
+        ply: v ? v.fromPly : state.ply,
+        variation: v && v.idx > 0 ? { fromPly: v.fromPly, moves: v.moves.slice(0, v.idx).map((m) => m.san), fen: currentFen() } : undefined,
+      }),
+    });
+    if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    let pendingRender = false;
+    const rerender = () => {
+      if (pendingRender) return;
+      pendingRender = true;
+      requestAnimationFrame(() => {
+        pendingRender = false;
+        if (state.game?.id === g.id) renderChat();
+      });
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let idx: number;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const event = block.match(/^event: (.*)$/m)?.[1];
+        const data = block.match(/^data: (.*)$/m)?.[1];
+        if (!event || !data) continue;
+        const ev = JSON.parse(data);
+        if (event === "session") c.sessionId = ev.sessionId;
+        else if (event === "text") reply.text += ev.text;
+        else if (event === "tool") reply.tools.push(ev.name);
+        else if (event === "done") {
+          if (ev.sessionId) c.sessionId = ev.sessionId;
+          if (ev.error) reply.error = ev.error;
+        } else if (event === "error") reply.error = ev.message;
+        rerender();
+      }
+    }
+  } catch (e) {
+    reply.error = (e as Error).message;
+  } finally {
+    reply.pending = false;
+    state.chatBusy = false;
+    setChatBusy(false);
+    if (state.game?.id === g.id) renderChat();
+  }
+}
+
+function setChatBusy(busy: boolean) {
+  for (const s of ["#btn-review", "#btn-explain", "#chat-form button"]) ($(s) as HTMLButtonElement).disabled = busy;
+}
+
+// ---------------- dialogs ----------------
+
+function openSettings() {
+  const f = $("#settings-form") as HTMLFormElement;
+  const cfg = state.config!;
+  (f.elements.namedItem("lichessUser") as HTMLInputElement).value = cfg.lichessUser;
+  (f.elements.namedItem("chesscomUser") as HTMLInputElement).value = cfg.chesscomUser;
+  (f.elements.namedItem("depth") as HTMLInputElement).value = String(cfg.depth);
+  (f.elements.namedItem("claudeModel") as HTMLInputElement).value = cfg.claudeModel;
+  ($("#dlg-settings") as HTMLDialogElement).showModal();
+}
+
+async function saveSettings() {
+  const f = $("#settings-form") as HTMLFormElement;
+  const get = (n: string) => (f.elements.namedItem(n) as HTMLInputElement).value.trim();
+  state.config = await api<Config>("/api/config", {
+    method: "PUT",
+    body: JSON.stringify({ lichessUser: get("lichessUser"), chesscomUser: get("chesscomUser"), depth: Number(get("depth")), claudeModel: get("claudeModel") }),
+  });
+  await loadGames(); // user colours may have changed
+}
+
+async function fetchGames() {
+  const btn = $("#btn-refresh") as HTMLButtonElement;
+  btn.disabled = true;
+  status("Fetching games…");
+  try {
+    const r = await api<{ added: number; fetched: number; errors: string[] }>("/api/games/refresh", { method: "POST" });
+    status(r.errors.length ? r.errors.join(" · ") : `${r.fetched} games fetched, ${r.added} new.`);
+    await loadGames();
+  } catch (e) {
+    status(`Fetch failed: ${(e as Error).message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function importPgns() {
+  const text = ($("#import-text") as HTMLTextAreaElement).value;
+  const files = ($("#import-file") as HTMLInputElement).files;
+  const sources = [text, ...(files ? await Promise.all([...files].map((f) => f.text())) : [])].filter((t) => t.trim());
+  const pgns = sources.flatMap((s) => s.split(/\n\s*\n(?=\[Event )/)).filter((p) => p.trim());
+  let last: Game | null = null;
+  const errors: string[] = [];
+  for (const pgn of pgns) {
+    try {
+      last = await api<Game>("/api/games/import", { method: "POST", body: JSON.stringify({ pgn }) });
+    } catch (e) {
+      errors.push((e as Error).message);
+    }
+  }
+  ($("#import-text") as HTMLTextAreaElement).value = "";
+  ($("#import-file") as HTMLInputElement).value = "";
+  status(errors.length ? errors.join(" · ") : `Imported ${pgns.length} game(s).`);
+  await loadGames();
+  if (last) openGame(last.id);
+}
+
+// ---------------- init ----------------
+
+async function init() {
+  cg = Chessground($("#board"), {
+    animation: { duration: 150 },
+    highlight: { lastMove: true, check: true },
+    movable: { free: false, events: { after: onUserMove } },
+    premovable: { enabled: false },
+    drawable: { enabled: true },
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const d = b.dataset.nav!;
+      if (d === "flip") {
+        state.orientation = state.orientation === "white" ? "black" : "white";
+        update();
+      } else nav(d as any);
+    }),
+  );
+  document.querySelectorAll<HTMLButtonElement>("#source-tabs button").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.filter = b.dataset.src!;
+      document.querySelectorAll("#source-tabs button").forEach((x) => x.classList.toggle("active", x === b));
+      renderGameList();
+    }),
+  );
+  $("#opt-live").addEventListener("change", update);
+  $("#opt-arrows").addEventListener("change", renderBoard);
+  $("#btn-refresh").addEventListener("click", fetchGames);
+  $("#btn-menu").addEventListener("click", () => setDrawer(!drawerOpen()));
+  $("#btn-drawer-close").addEventListener("click", () => setDrawer(false));
+  $("#drawer-backdrop").addEventListener("click", () => setDrawer(false));
+  $("#btn-settings").addEventListener("click", openSettings);
+  $("#btn-import").addEventListener("click", () => ($("#dlg-import") as HTMLDialogElement).showModal());
+  $("#dlg-settings").addEventListener("close", () => {
+    if (($("#dlg-settings") as HTMLDialogElement).returnValue === "save") saveSettings();
+  });
+  $("#dlg-import").addEventListener("close", () => {
+    if (($("#dlg-import") as HTMLDialogElement).returnValue === "import") importPgns();
+  });
+
+  $("#btn-review").addEventListener("click", () =>
+    ask("Review this game for me. What decided it, what were my most important mistakes and what should I have done instead, and what should I practise?"),
+  );
+  $("#btn-explain").addEventListener("click", () =>
+    ask(
+      state.variation
+        ? "Explain the side line currently on the board. Is it better than what was played, and why?"
+        : "Explain the last move shown on the board: what was the idea, was it good or bad and why, and what should have been played?",
+    ),
+  );
+  $("#btn-newchat").addEventListener("click", () => {
+    if (state.game) state.chats.delete(state.game.id);
+    renderChat();
+  });
+  const input = $("#chat-input") as HTMLTextAreaElement;
+  $("#chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = input.value;
+    input.value = "";
+    ask(q);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("#chat-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const t = e.target as HTMLElement;
+    if (t.closest("input, textarea, dialog")) return;
+    if (e.key === "Escape" && drawerOpen()) {
+      setDrawer(false);
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "g") {
+      setDrawer(!drawerOpen());
+      e.preventDefault();
+      return;
+    }
+    if (drawerOpen()) return;
+    if (e.key === "ArrowLeft") nav("prev");
+    else if (e.key === "ArrowRight") nav("next");
+    else if (e.key === "ArrowUp" || e.key === "Home") nav("start");
+    else if (e.key === "ArrowDown" || e.key === "End") nav("end");
+    else if (e.key === "f") {
+      state.orientation = state.orientation === "white" ? "black" : "white";
+      update();
+    } else if (e.key === "Escape") exitVariation();
+    else return;
+    e.preventDefault();
+  });
+
+  const st = await api<{ config: Config; engine: string | null; engineError: string | null; claude: boolean }>("/api/state");
+  state.config = st.config;
+  const notes = [st.engine ? `Engine: ${st.engine}` : `⚠ Stockfish not available: ${st.engineError}`];
+  if (!st.claude) notes.push("⚠ `claude` CLI not found: the coach won't work");
+  status(notes.join(" · "));
+
+  await loadGames();
+  update();
+  renderChat();
+  const [hashId, hashPly] = location.hash.slice(1).split("@");
+  const fromHash = decodeURIComponent(hashId ?? "");
+  if (fromHash && state.games.some((g) => g.id === fromHash)) openGame(fromHash, Number(hashPly) || 0);
+  else if (!st.config.lichessUser && !st.config.chesscomUser) openSettings();
+  else setDrawer(true); // nothing open yet: show the games
+}
+
+init();

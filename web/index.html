@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>chessbunny</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="header-left">
+        <button id="btn-menu" class="icon" title="Games (g)" aria-label="Open game list" aria-controls="drawer" aria-expanded="false">☰</button>
+        <h1>♞ chessbunny</h1>
+      </div>
+      <div class="header-actions">
+        <span id="status" class="muted"></span>
+        <button id="btn-settings">Settings</button>
+      </div>
+    </header>
+
+    <div id="drawer-backdrop" hidden></div>
+    <aside id="drawer" aria-label="Games" inert>
+      <div class="drawer-head">
+        <strong>Games</strong>
+        <span class="spacer"></span>
+        <button id="btn-refresh" class="small" title="Download recent games from Lichess / Chess.com">⟳ Fetch</button>
+        <button id="btn-import" class="small">Import PGN</button>
+        <button id="btn-drawer-close" class="icon small" aria-label="Close game list">✕</button>
+      </div>
+      <div class="tabs" id="source-tabs">
+        <button data-src="all" class="active">All</button>
+        <button data-src="lichess">Lichess</button>
+        <button data-src="chesscom">Chess.com</button>
+        <button data-src="pgn">PGN</button>
+      </div>
+      <ul id="game-list"></ul>
+    </aside>
+
+    <main>
+      <section id="board-col">
+        <div id="game-head"></div>
+        <div class="board-row">
+          <div id="eval-bar"><div id="eval-fill"></div><span id="eval-text"></span></div>
+          <div id="board" class="cg-wrap"></div>
+        </div>
+        <div class="nav">
+          <button data-nav="start" title="Start (↑)">⏮</button>
+          <button data-nav="prev" title="Back (←)">◀</button>
+          <button data-nav="next" title="Forward (→)">▶</button>
+          <button data-nav="end" title="End (↓)">⏭</button>
+          <button data-nav="flip" title="Flip board (f)">⇅</button>
+          <label class="toggle"><input type="checkbox" id="opt-live" /> live engine</label>
+          <label class="toggle"><input type="checkbox" id="opt-arrows" checked /> arrows</label>
+        </div>
+        <div class="under-board">
+          <div id="variation-bar" hidden></div>
+          <div id="engine-lines"></div>
+          <div id="move-info"></div>
+          <div id="graph"></div>
+          <div id="moves"></div>
+          <div id="summary"></div>
+        </div>
+      </section>
+
+      <section id="chat">
+        <div class="chat-head">
+          <strong>Coach</strong>
+          <span class="muted small">via Claude Code</span>
+          <span class="spacer"></span>
+          <button id="btn-review" class="small">Review game</button>
+          <button id="btn-explain" class="small">Explain this move</button>
+          <button id="btn-newchat" class="small" title="Start a new conversation">New chat</button>
+        </div>
+        <div id="chat-log"></div>
+        <form id="chat-form">
+          <textarea id="chat-input" rows="3" placeholder="Ask about this position or game… (Enter to send, Shift+Enter for newline)"></textarea>
+          <button type="submit" class="primary">Ask</button>
+        </form>
+      </section>
+    </main>
+
+    <dialog id="dlg-settings">
+      <form method="dialog" id="settings-form">
+        <h2>Settings</h2>
+        <label>Lichess username <input name="lichessUser" autocomplete="off" /></label>
+        <label>Chess.com username <input name="chesscomUser" autocomplete="off" /></label>
+        <label>Review depth <input name="depth" type="number" min="8" max="30" /></label>
+        <p class="muted small">Depth 16 takes ~1 min per game on most machines; higher = slower but more precise.</p>
+        <label>Claude model <input name="claudeModel" placeholder="(Claude Code default)" autocomplete="off" /></label>
+        <p class="muted small">e.g. <code>opus</code>, <code>sonnet</code>, <code>haiku</code>. Uses your logged-in Claude Code subscription.</p>
+        <menu>
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="save" class="primary">Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-import">
+      <form method="dialog" id="import-form">
+        <h2>Import PGN</h2>
+        <input type="file" id="import-file" accept=".pgn,text/plain" multiple />
+        <textarea id="import-text" rows="10" placeholder="…or paste PGN here"></textarea>
+        <menu>
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="import" class="primary">Import</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>
