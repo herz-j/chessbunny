@@ -44,15 +44,22 @@ export async function ensureDataDirs() {
   await mkdir(ANALYSIS_DIR, { recursive: true });
 }
 
-export async function loadConfig(): Promise<Config> {
+/** Only the values the user set; defaults stay out of the file so they can still change (e.g. a new engines/ binary). */
+async function loadSaved(): Promise<Partial<Config>> {
   const f = Bun.file(CONFIG_FILE);
-  if (!(await f.exists())) return { ...defaults };
-  return { ...defaults, ...(await f.json()) };
+  return (await f.exists()) ? await f.json() : {};
+}
+
+export async function loadConfig(): Promise<Config> {
+  return { ...defaults, ...(await loadSaved()) };
 }
 
 export async function saveConfig(patch: Partial<Config>): Promise<Config> {
   await ensureDataDirs();
-  const cfg = { ...(await loadConfig()), ...patch };
-  await Bun.write(CONFIG_FILE, JSON.stringify(cfg, null, 2));
-  return cfg;
+  const saved: Partial<Config> = { ...(await loadSaved()), ...patch };
+  for (const k of Object.keys(saved) as (keyof Config)[]) {
+    if (saved[k] === defaults[k]) delete saved[k];
+  }
+  await Bun.write(CONFIG_FILE, JSON.stringify(saved, null, 2));
+  return { ...defaults, ...saved };
 }
