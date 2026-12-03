@@ -9,12 +9,22 @@ import { analysePosition, getOrAnalyse, loadAnalysis } from "./core/analysis.ts"
 import { getEngine, shutdownEngines } from "./core/engine.ts";
 import { gameHeader, moveDetail, moveLabel, reviewText } from "./core/report.ts";
 import { askClaude, claudeAvailable } from "./claude.ts";
+import { loadChat, resetChat, saveChat, type Chat, type ChatEntry } from "./core/chats.ts";
+import { createReport, describeFilter, listReports, loadReport, reportText, selectGames, type ReportFilter } from "./core/reports.ts";
 
 await ensureDataDirs();
 const PORT = Number(process.env.PORT ?? 3737);
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
 const id = (req: { params: { id: string } }) => decodeURIComponent(req.params.id);
+
+function parseFilter(body: any): ReportFilter {
+  const f: ReportFilter = { count: Math.max(1, Math.min(200, Math.round(Number(body?.count) || 20))) };
+  if (["lichess", "chesscom", "pgn"].includes(body?.source)) f.source = body.source;
+  if (typeof body?.speed === "string" && body.speed) f.speed = body.speed;
+  if (body?.color === "white" || body?.color === "black") f.color = body.color;
+  return f;
+}
 
 /** Server-sent events from an async generator of JSON payloads. */
 function sse(gen: (send: (event: string, data: unknown) => void) => Promise<void>): Response {
@@ -37,6 +47,37 @@ function sse(gen: (send: (event: string, data: unknown) => void) => Promise<void
     },
   });
   return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
+}
+
+/** Ask Claude in the chat stored under `key`, streaming the answer and saving both sides of the exchange. */
+async function streamAnswer(req: Request, key: string, chat: Chat, question: string, prompt: string): Promise<Response> {
+  chat.entries.push({ role: "user", text: question, at: new Date().toISOString() });
+  await saveChat(key, chat);
+
+  // The answer is collected here too and saved when it ends, even if the page was closed meanwhile.
+  const reply: Extract<ChatEntry, { role: "assistant" }> = { role: "assistant", text: "", tools: [], at: "" };
+  return sse(async (send) => {
+    try {
+      for await (const ev of askClaude(prompt, { sessionId: chat.sessionId, signal: req.signal })) {
+        if (ev.type === "session") chat.sessionId = ev.sessionId;
+        else if (ev.type === "text") reply.text += ev.text;
+        else if (ev.type === "tool") reply.tools.push(ev.name);
+        else if (ev.type === "done") {
+          if (ev.sessionId) chat.sessionId = ev.sessionId;
+          if (ev.error) reply.error = ev.error;
+        }
+        send(ev.type, ev);
+      }
+    } catch (e) {
+      reply.error = (e as Error).message;
+      throw e;
+    } finally {
+      if (req.signal.aborted && !reply.error) reply.error = "Interrupted (the page was closed).";
+      reply.at = new Date().toISOString();
+      chat.entries.push(reply);
+      await saveChat(key, chat);
+    }
+  });
 }
 
 const server = Bun.serve({
@@ -64,10 +105,11 @@ const server = Bun.serve({
     "/api/config": {
       async PUT(req) {
         const body = (await req.json()) as Partial<Config>;
-        const allowed: (keyof Config)[] = ["lichessUser", "chesscomUser", "depth", "claudeModel"];
+        const allowed: (keyof Config)[] = ["lichessUser", "chesscomUser", "depth", "batchDepth", "claudeModel"];
         const patch: Partial<Config> = {};
         for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
         if (patch.depth !== undefined) patch.depth = Math.max(8, Math.min(30, Number(patch.depth) || 16));
+        if (patch.batchDepth !== undefined) patch.batchDepth = Math.max(8, Math.min(30, Number(patch.batchDepth) || 12));
         return json(await saveConfig(patch));
       },
     },
@@ -112,6 +154,16 @@ const server = Bun.serve({
       },
     },
 
+    "/api/games/:id/chat": {
+      async GET(req) {
+        return json(await loadChat(id(req)));
+      },
+      // "New conversation": keeps the log, drops Claude's context.
+      async DELETE(req) {
+        return json(await resetChat(id(req)));
+      },
+    },
+
     "/api/games/:id/analyse": {
       async GET(req) {
         const g = await getGame(id(req));
@@ -121,6 +173,45 @@ const server = Bun.serve({
           const a = await getOrAnalyse(g, (done, total) => send("progress", { done, total }), { force });
           send("done", a);
         });
+      },
+    },
+
+    "/api/reports": {
+      async GET() {
+        return json(await listReports());
+      },
+      // Analyse whatever is missing (can take a while), then build and save the report.
+      async POST(req) {
+        const f = parseFilter(await req.json());
+        return sse(async (send) => {
+          const r = await createReport(f, (p) => send("progress", p));
+          send("done", r);
+        });
+      },
+    },
+
+    "/api/reports/preview": {
+      // How many games a filter picks, and how many of them still need the engine.
+      async POST(req) {
+        const picked = await selectGames(parseFilter(await req.json()));
+        const missing = (await Promise.all(picked.map(({ game }) => loadAnalysis(game.id)))).filter((a) => !a).length;
+        return json({ games: picked.length, missing });
+      },
+    },
+
+    "/api/reports/:id": {
+      async GET(req) {
+        const r = await loadReport(id(req));
+        return r ? json({ ...r, title: describeFilter(r.filter) }) : json({ error: "not found" }, 404);
+      },
+    },
+
+    "/api/reports/:id/chat": {
+      async GET(req) {
+        return json(await loadChat(`report:${id(req)}`));
+      },
+      async DELETE(req) {
+        return json(await resetChat(`report:${id(req)}`));
       },
     },
 
@@ -141,20 +232,37 @@ const server = Bun.serve({
     "/api/ask": {
       async POST(req) {
         const body = (await req.json()) as {
-          gameId: string;
+          gameId?: string;
+          reportId?: string;
           question: string;
           ply?: number;
-          sessionId?: string;
           variation?: { fromPly: number; moves: string[]; fen: string };
         };
-        const g = await getGame(body.gameId);
-        if (!g) return json({ error: "not found" }, 404);
         if (!claudeAvailable()) return json({ error: "The `claude` CLI was not found on PATH." }, 500);
+        if (body.reportId) {
+          const r = await loadReport(body.reportId);
+          if (!r) return json({ error: "not found" }, 404);
+          const key = `report:${r.id}`;
+          const chat = await loadChat(key);
+          const parts: string[] = [];
+          if (!chat.sessionId)
+            parts.push(
+              "The user is looking at a report of patterns across several of their recent games (no board is shown). Only the user's own play matters here.",
+              "Game ids and plies below can be passed to get_move / get_game_review for more detail.",
+              "",
+              await reportText(r),
+            );
+          parts.push("", `User's question: ${body.question}`);
+          return streamAnswer(req, key, chat, body.question, parts.join("\n"));
+        }
+        const g = body.gameId ? await getGame(body.gameId) : undefined;
+        if (!g) return json({ error: "not found" }, 404);
         const cfg = await loadConfig();
         const a = await loadAnalysis(g.id);
+        const chat = await loadChat(g.id);
 
         const parts: string[] = [];
-        if (!body.sessionId) {
+        if (!chat.sessionId) {
           parts.push(a ? reviewText(g, a, cfg) : `${gameHeader(g, cfg)}\n(Not analysed yet. Call get_game_review to analyse.)`);
           parts.push("", "PGN:", g.pgn.replace(/\{[^}]*\}/g, "").replace(/\s+/g, " ").slice(0, 6000));
         }
@@ -172,11 +280,7 @@ const server = Bun.serve({
           parts.push("", "The board shows the starting position.");
         }
         parts.push("", `User's question: ${body.question}`);
-        const prompt = parts.join("\n");
-
-        return sse(async (send) => {
-          for await (const ev of askClaude(prompt, { sessionId: body.sessionId, signal: req.signal })) send(ev.type, ev);
-        });
+        return streamAnswer(req, g.id, chat, body.question, parts.join("\n"));
       },
     },
   },

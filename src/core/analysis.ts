@@ -149,7 +149,7 @@ export type Progress = (done: number, total: number) => void;
 const inFlight = new Map<string, { promise: Promise<GameAnalysis>; listeners: Set<Progress> }>();
 
 /** Return the cached review, or run one (deduplicated if already running in this process). */
-export async function getOrAnalyse(game: Game, onProgress?: Progress, opts: { force?: boolean } = {}): Promise<GameAnalysis> {
+export async function getOrAnalyse(game: Game, onProgress?: Progress, opts: { force?: boolean; depth?: number } = {}): Promise<GameAnalysis> {
   if (!opts.force) {
     const cached = await loadAnalysis(game.id);
     if (cached) return cached;
@@ -157,7 +157,7 @@ export async function getOrAnalyse(game: Game, onProgress?: Progress, opts: { fo
   let job = inFlight.get(game.id);
   if (!job) {
     const listeners = new Set<Progress>();
-    const promise = analyseGame(game, (d, t) => listeners.forEach((l) => l(d, t))).finally(() => inFlight.delete(game.id));
+    const promise = analyseGame(game, (d, t) => listeners.forEach((l) => l(d, t)), opts.depth).finally(() => inFlight.delete(game.id));
     job = { promise, listeners };
     inFlight.set(game.id, job);
   }
@@ -182,8 +182,9 @@ export function parseGame(pgn: string) {
   return { history, clocks, startFen };
 }
 
-async function analyseGame(game: Game, onProgress: Progress): Promise<GameAnalysis> {
+async function analyseGame(game: Game, onProgress: Progress, depthOverride?: number): Promise<GameAnalysis> {
   const cfg = await loadConfig();
+  const depth = depthOverride ?? cfg.depth;
   const engine = await getEngine("batch");
   const { history, clocks, startFen } = parseGame(game.pgn);
 
@@ -196,7 +197,7 @@ async function analyseGame(game: Game, onProgress: Progress): Promise<GameAnalys
     if (terminal) {
       evals.push({ score: terminal, line: null });
     } else {
-      const [line] = await engine.analyse(fen, { depth: cfg.depth, movetime: cfg.maxMsPerPosition });
+      const [line] = await engine.analyse(fen, { depth, movetime: cfg.maxMsPerPosition });
       evals.push({ score: line?.score ?? { cp: 0 }, line: line ?? null });
     }
     onProgress(i + 1, fens.length);
@@ -260,7 +261,7 @@ async function analyseGame(game: Game, onProgress: Progress): Promise<GameAnalys
   const analysis: GameAnalysis = {
     gameId: game.id,
     engine: engine.name,
-    depth: cfg.depth,
+    depth,
     createdAt: new Date().toISOString(),
     startFen,
     moves,

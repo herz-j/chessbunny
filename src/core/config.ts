@@ -13,6 +13,8 @@ export interface Config {
   chesscomUser: string;
   /** Search depth per position for full-game reviews. */
   depth: number;
+  /** Search depth for games analysed in bulk for a pattern report (lower = faster; a game opened later keeps it until re-analysed). */
+  batchDepth: number;
   /** Time cap per position in a game review (ms): stops rare positions where depth explodes. */
   maxMsPerPosition: number;
   threads: number;
@@ -26,6 +28,7 @@ const defaults: Config = {
   lichessUser: "",
   chesscomUser: "",
   depth: 16,
+  batchDepth: 12,
   maxMsPerPosition: 2500,
   threads: Math.max(1, cpus().length - 1),
   hashMb: 256,

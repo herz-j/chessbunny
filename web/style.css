@@ -454,6 +454,182 @@ main {
   cursor: pointer;
 }
 
+/* ---- pattern report (left column instead of the board) ---- */
+#report-col {
+  flex: none;
+  width: calc(var(--board) + 32px + 14px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-right: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+.report-head h2 {
+  font-size: 17px;
+  margin: 0 0 2px;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.card {
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.card-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.card-value {
+  font-size: 20px;
+  font-weight: 700;
+}
+.card-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.trend svg {
+  display: block;
+  width: 100%;
+  height: 90px;
+  background: var(--panel);
+  border-radius: 8px;
+}
+.trend-legend {
+  margin-top: 3px;
+}
+.rsec {
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.rsec h3 {
+  font-size: 14px;
+  margin: 0 0 8px;
+}
+.rows {
+  display: grid;
+  grid-template-columns: 150px 1fr 48px minmax(0, 1.2fr);
+  gap: 4px 10px;
+  align-items: center;
+}
+.type .rows {
+  grid-template-columns: minmax(0, 2fr) 1fr 32px;
+}
+.row-label {
+  font-size: 13px;
+}
+.bar {
+  height: 8px;
+  background: var(--panel-2);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+.bar-fill.fill-loss,
+.bar-fill.fill-mistake {
+  background: var(--mistake);
+}
+.bar-fill.fill-good {
+  background: var(--best);
+}
+.types {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.examples summary {
+  cursor: pointer;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.examples ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+.ex {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.ex:hover {
+  background: var(--panel-2);
+}
+.ex-move {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ex-rest {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table {
+  display: grid;
+  gap: 3px 12px;
+  font-size: 13px;
+}
+.table.openings {
+  grid-template-columns: 1fr auto auto auto auto;
+}
+.table .h {
+  font-size: 11px;
+  color: var(--muted);
+}
+.report-games {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.report-games li {
+  display: grid;
+  grid-template-columns: 24px 1fr auto auto;
+  gap: 0 10px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.report-games li:hover {
+  background: var(--panel-2);
+}
+.report-games .res {
+  grid-row: span 2;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 11px;
+}
+.report-games li > span:last-child {
+  grid-column: 2 / 5;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#game-list li.new-report .opp {
+  color: var(--accent);
+}
+#game-head button.back {
+  margin-right: 8px;
+}
+
 /* ---- coach (whole right side) ---- */
 #chat {
   background: var(--panel);
@@ -501,6 +677,20 @@ main {
 .msg.assistant h3 {
   font-size: 15.5px;
   margin: 0.8em 0 0.3em;
+}
+.chat-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.chat-divider::before,
+.chat-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border);
 }
 .msg .tools {
   font-size: 11px;
@@ -559,6 +749,7 @@ dialog label {
   font-size: 13px;
 }
 dialog input:not([type="file"]),
+dialog select,
 dialog textarea {
   background: var(--panel-2);
   color: var(--text);
@@ -599,8 +790,12 @@ code {
     flex-direction: column;
     height: auto;
   }
-  #board-col {
+  #board-col,
+  #report-col {
     overflow: visible;
+  }
+  #report-col {
+    width: 100%;
   }
   #chat {
     min-height: 80vh;

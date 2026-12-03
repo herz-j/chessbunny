@@ -26,6 +26,7 @@
         <span class="spacer"></span>
         <button id="btn-refresh" class="small" title="Download recent games from Lichess / Chess.com">⟳ Fetch</button>
         <button id="btn-import" class="small">Import PGN</button>
+        <button id="btn-newreport" class="small" title="Look for patterns across your recent games">Patterns…</button>
         <button id="btn-drawer-close" class="icon small" aria-label="Close game list">✕</button>
       </div>
       <div class="tabs" id="source-tabs">
@@ -33,6 +34,7 @@
         <button data-src="lichess">Lichess</button>
         <button data-src="chesscom">Chess.com</button>
         <button data-src="pgn">PGN</button>
+        <button data-src="reports">Reports</button>
       </div>
       <ul id="game-list"></ul>
     </aside>
@@ -63,14 +65,17 @@
         </div>
       </section>
 
+      <section id="report-col" hidden></section>
+
       <section id="chat">
         <div class="chat-head">
           <strong>Coach</strong>
           <span class="muted small">via Claude Code</span>
           <span class="spacer"></span>
+          <button id="btn-patterns" class="small" hidden>Summarise patterns</button>
           <button id="btn-review" class="small">Review game</button>
           <button id="btn-explain" class="small">Explain this move</button>
-          <button id="btn-newchat" class="small" title="Start a new conversation">New chat</button>
+          <button id="btn-newchat" class="small" title="Start a new conversation: earlier messages stay visible, but the coach forgets them">New chat</button>
         </div>
         <div id="chat-log"></div>
         <form id="chat-form">
@@ -87,6 +92,8 @@
         <label>Chess.com username <input name="chesscomUser" autocomplete="off" /></label>
         <label>Review depth <input name="depth" type="number" min="8" max="30" /></label>
         <p class="muted small">Depth 16 takes ~1 min per game on most machines; higher = slower but more precise.</p>
+        <label>Pattern report depth <input name="batchDepth" type="number" min="8" max="30" /></label>
+        <p class="muted small">Used for games analysed in bulk for a pattern report. Lower is much faster and good enough for spotting patterns; re-analyse a single game to look at it in full depth.</p>
         <label>Claude model <input name="claudeModel" placeholder="(Claude Code default)" autocomplete="off" /></label>
         <p class="muted small">e.g. <code>opus</code>, <code>sonnet</code>, <code>haiku</code>. Uses your logged-in Claude Code subscription.</p>
         <menu>
@@ -104,6 +111,47 @@
         <menu>
           <button value="cancel" formnovalidate>Cancel</button>
           <button value="import" class="primary">Import</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-report">
+      <form method="dialog" id="report-form">
+        <h2>Patterns across recent games</h2>
+        <p class="muted small">Looks only at your own moves: where you lose win chances, what kind of mistakes you make, whether you punish your opponents' mistakes, and how you convert winning positions.</p>
+        <label>Number of recent games <input name="count" type="number" min="1" max="200" value="20" /></label>
+        <label
+          >Time control
+          <select name="speed">
+            <option value="">Any</option>
+            <option value="bullet">Bullet</option>
+            <option value="blitz">Blitz</option>
+            <option value="rapid">Rapid</option>
+            <option value="classical">Classical</option>
+            <option value="daily">Daily</option>
+          </select>
+        </label>
+        <label
+          >Source
+          <select name="source">
+            <option value="">All</option>
+            <option value="lichess">Lichess</option>
+            <option value="chesscom">Chess.com</option>
+            <option value="pgn">PGN</option>
+          </select>
+        </label>
+        <label
+          >Your colour
+          <select name="color">
+            <option value="">Both</option>
+            <option value="white">White</option>
+            <option value="black">Black</option>
+          </select>
+        </label>
+        <p id="report-preview" class="muted small"></p>
+        <menu>
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="create" class="primary" id="btn-create-report">Create report</button>
         </menu>
       </form>
     </dialog>

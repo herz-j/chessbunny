@@ -11,6 +11,8 @@ import type { GameAnalysis, MoveAnalysis, PositionLine, SideSummary } from "../s
 import type { Game } from "../src/core/games.ts";
 import type { Score } from "../src/core/engine.ts";
 import type { Config } from "../src/core/config.ts";
+import type { BatchProgress, Report, ReportFilter, ReportListItem } from "../src/core/reports.ts";
+import type { Example } from "../src/core/patterns.ts";
 
 // ---------------- types & state ----------------
 
@@ -24,7 +26,7 @@ interface Ply {
   fen: string; // after
 }
 interface ChatMsg {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "divider";
   text: string;
   tools: string[];
   error?: string;
@@ -45,9 +47,28 @@ const state = {
   variation: null as { fromPly: number; moves: Ply[]; idx: number } | null,
   orientation: "white" as Color,
   live: null as { fen: string; lines: PositionLine[] } | null,
-  chats: new Map<string, { sessionId?: string; msgs: ChatMsg[] }>(),
+  /** Coach chats by key (game id, or "report:<id>"), loaded from the server (data/chats) when opened. */
+  chats: new Map<string, ChatMsg[]>(),
   chatBusy: false,
+  /** What the page shows: one game on the board, or a multi-game pattern report. */
+  mode: "game" as "game" | "report",
+  reports: [] as ReportListItem[],
+  report: null as (Report & { title: string }) | null,
+  /** A report being built (games being analysed). */
+  reportJob: null as { filter: ReportFilter; progress: BatchProgress | null; error?: string } | null,
+  /** Set when a game was opened from a report, for the "back to report" link. */
+  returnToReport: null as string | null,
 };
+
+/** Chat key of what is on screen. */
+function chatKey(): string | null {
+  if (state.mode === "report") return state.report ? `report:${state.report.id}` : null;
+  return state.game?.id ?? null;
+}
+
+function chatUrl(key: string): string {
+  return key.startsWith("report:") ? `/api/reports/${encodeURIComponent(key.slice(7))}/chat` : `/api/games/${encodeURIComponent(key)}/chat`;
+}
 
 // ---------------- helpers ----------------
 
@@ -400,6 +421,7 @@ function outcome(g: ListItem): "win" | "loss" | "draw" | null {
 
 function renderGameList() {
   const ul = $("#game-list");
+  if (state.filter === "reports") return renderReportList();
   const games = state.games.filter((g) => state.filter === "all" || g.source === state.filter);
   if (!games.length) {
     ul.replaceChildren(
@@ -416,7 +438,7 @@ function renderGameList() {
       const src = g.source === "chesscom" ? "Chess.com" : g.source === "lichess" ? "Lichess" : "PGN";
       return el(
         "li",
-        { class: state.game?.id === g.id ? "active" : "", onClick: () => openGame(g.id), title: g.opening ?? "" },
+        { class: state.mode === "game" && state.game?.id === g.id ? "active" : "", onClick: () => openGame(g.id), title: g.opening ?? "" },
         el("span", { class: `res ${o ?? "draw"}` }, o === "win" ? "W" : o === "loss" ? "L" : o === "draw" ? "½" : g.result === "*" ? "…" : g.result.replace("1/2-1/2", "½")),
         el("span", { class: "opp" }, (g.userColor ? (g.userColor === "white" ? "⚪ " : "⚫ ") : "") + title),
         el("span", { class: "acc", title: "Your accuracy" }, acc),
@@ -433,8 +455,11 @@ async function loadGames() {
 
 // ---------------- game view ----------------
 
-async function openGame(id: string, ply = 0) {
+async function openGame(id: string, ply = 0, fromReport: string | null = null) {
   const r = await api<{ game: Game; userColor: Color | null; analysis: GameAnalysis | null }>(`/api/games/${encodeURIComponent(id)}`);
+  await loadChat(id);
+  state.returnToReport = fromReport;
+  setMode("game");
   state.game = r.game;
   state.userColor = r.userColor;
   state.analysis = r.analysis;
@@ -501,8 +526,15 @@ function renderHead() {
     return;
   }
   const date = new Date(g.date).toLocaleString();
+  const back = state.returnToReport;
   head.replaceChildren(
-    el("span", {}, el("strong", {}, `${g.white.name} – ${g.black.name}`), el("span", { class: "muted" }, `  ${g.result}`)),
+    el(
+      "span",
+      {},
+      back ? el("button", { class: "small back", onClick: () => openReport(back), title: "Back to the pattern report" }, "← Report") : "",
+      el("strong", {}, `${g.white.name} – ${g.black.name}`),
+      el("span", { class: "muted" }, `  ${g.result}`),
+    ),
     el("span", { class: "muted small" }, `${g.opening ?? ""}${g.opening ? " · " : ""}${date}${g.url ? " · " : ""}`, g.url ? el("a", { href: g.url, target: "_blank", rel: "noreferrer" }, "open on site") : ""),
   );
 }
@@ -666,6 +698,7 @@ function renderMoveInfo() {
 }
 
 function update() {
+  if (state.mode !== "game") return;
   // Keep game + ply in the URL so a reload (or bookmark) returns to the same position.
   if (state.game) history.replaceState(null, "", `#${encodeURIComponent(state.game.id)}@${state.variation ? state.variation.fromPly : state.ply}`);
   renderHead();
@@ -690,32 +723,65 @@ marked.use({
   },
 });
 
-function chatFor(id: string) {
+function chatFor(id: string): ChatMsg[] {
   let c = state.chats.get(id);
-  if (!c) state.chats.set(id, (c = { msgs: [] }));
+  if (!c) state.chats.set(id, (c = []));
   return c;
+}
+
+/** Fetch a saved chat once (afterwards the in-memory copy is kept in step with the server). */
+async function loadChat(id: string) {
+  if (state.chats.has(id)) return;
+  try {
+    const chat = await api<{ entries: ChatMsg[] }>(chatUrl(id));
+    if (!state.chats.has(id)) state.chats.set(id, chat.entries.map((e) => ({ ...e, tools: e.tools ?? [] })));
+  } catch (e) {
+    status(`Could not load the saved chat: ${(e as Error).message}`);
+  }
+}
+
+async function newConversation() {
+  const key = chatKey();
+  if (!key || state.chatBusy) return;
+  try {
+    const chat = await api<{ entries: ChatMsg[] }>(chatUrl(key), { method: "DELETE" });
+    state.chats.set(key, chat.entries.map((e) => ({ ...e, tools: e.tools ?? [] })));
+  } catch (e) {
+    status(`Could not start a new conversation: ${(e as Error).message}`);
+  }
+  if (chatKey() === key) renderChat();
 }
 
 function renderChat() {
   const log = $("#chat-log");
-  const g = state.game;
-  if (!g) {
-    log.replaceChildren(el("div", { class: "muted small" }, "Open a game to talk about it."));
+  const key = chatKey();
+  const isReport = state.mode === "report";
+  $("#btn-patterns").hidden = !isReport;
+  $("#btn-review").hidden = isReport;
+  $("#btn-explain").hidden = isReport;
+  ($("#chat-input") as HTMLTextAreaElement).placeholder = isReport
+    ? "Ask about your patterns… (Enter to send, Shift+Enter for newline)"
+    : "Ask about this position or game… (Enter to send, Shift+Enter for newline)";
+  if (!key) {
+    log.replaceChildren(el("div", { class: "muted small" }, isReport ? "The coach can discuss the report once it is ready." : "Open a game to talk about it."));
     return;
   }
-  const c = chatFor(g.id);
-  if (!c.msgs.length) {
+  const c = chatFor(key);
+  if (!c.length) {
     log.replaceChildren(
       el(
         "div",
         { class: "muted small" },
-        "Ask the coach anything about this game. It sees the Stockfish review and the position on the board, and can run the engine itself. Runs `claude -p` on your machine, using your Claude subscription.",
+        isReport
+          ? "Ask the coach about the patterns in these games. It sees the whole report, and can look up any of the games and run the engine itself."
+          : "Ask the coach anything about this game. It sees the Stockfish review and the position on the board, and can run the engine itself. Runs `claude -p` on your machine, using your Claude subscription.",
       ),
     );
     return;
   }
   log.replaceChildren(
-    ...c.msgs.map((m) => {
+    ...c.map((m) => {
+      if (m.role === "divider") return el("div", { class: "chat-divider" }, "new conversation");
       if (m.role === "user") return el("div", { class: "msg user" }, m.text);
       const body = el("div", { class: "md" + (m.pending ? " typing" : "") });
       body.innerHTML = marked.parse(m.text || (m.pending ? "" : "…"), { async: false }) as string;
@@ -732,13 +798,13 @@ function renderChat() {
 }
 
 async function ask(question: string) {
-  const g = state.game;
-  if (!g || state.chatBusy || !question.trim()) return;
-  const c = chatFor(g.id);
-  const v = state.variation;
-  c.msgs.push({ role: "user", text: question, tools: [] });
+  const key = chatKey();
+  if (!key || state.chatBusy || !question.trim()) return;
+  const c = chatFor(key);
+  const v = state.mode === "game" ? state.variation : null;
+  c.push({ role: "user", text: question, tools: [] });
   const reply: ChatMsg = { role: "assistant", text: "", tools: [], pending: true };
-  c.msgs.push(reply);
+  c.push(reply);
   state.chatBusy = true;
   setChatBusy(true);
   renderChat();
@@ -746,60 +812,511 @@ async function ask(question: string) {
     const res = await fetch("/api/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        gameId: g.id,
-        question,
-        sessionId: c.sessionId,
-        ply: v ? v.fromPly : state.ply,
-        variation: v && v.idx > 0 ? { fromPly: v.fromPly, moves: v.moves.slice(0, v.idx).map((m) => m.san), fen: currentFen() } : undefined,
-      }),
+      body: JSON.stringify(
+        key.startsWith("report:")
+          ? { reportId: key.slice(7), question }
+          : {
+              gameId: key,
+              question,
+              ply: v ? v.fromPly : state.ply,
+              variation: v && v.idx > 0 ? { fromPly: v.fromPly, moves: v.moves.slice(0, v.idx).map((m) => m.san), fen: currentFen() } : undefined,
+            },
+      ),
     });
-    if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buf = "";
     let pendingRender = false;
     const rerender = () => {
       if (pendingRender) return;
       pendingRender = true;
       requestAnimationFrame(() => {
         pendingRender = false;
-        if (state.game?.id === g.id) renderChat();
+        if (chatKey() === key) renderChat();
       });
     };
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += value;
-      let idx: number;
-      while ((idx = buf.indexOf("\n\n")) >= 0) {
-        const block = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const event = block.match(/^event: (.*)$/m)?.[1];
-        const data = block.match(/^data: (.*)$/m)?.[1];
-        if (!event || !data) continue;
-        const ev = JSON.parse(data);
-        if (event === "session") c.sessionId = ev.sessionId;
-        else if (event === "text") reply.text += ev.text;
-        else if (event === "tool") reply.tools.push(ev.name);
-        else if (event === "done") {
-          if (ev.sessionId) c.sessionId = ev.sessionId;
-          if (ev.error) reply.error = ev.error;
-        } else if (event === "error") reply.error = ev.message;
-        rerender();
-      }
-    }
+    await readSse(res, (event, ev) => {
+      if (event === "text") reply.text += ev.text;
+      else if (event === "tool") reply.tools.push(ev.name);
+      else if (event === "done") {
+        if (ev.error) reply.error = ev.error;
+      } else if (event === "error") reply.error = ev.message;
+      rerender();
+    });
   } catch (e) {
     reply.error = (e as Error).message;
   } finally {
     reply.pending = false;
     state.chatBusy = false;
     setChatBusy(false);
-    if (state.game?.id === g.id) renderChat();
+    if (chatKey() === key) renderChat();
+  }
+}
+
+/** Read a server-sent-event response from fetch (used for POST streams, which EventSource can't do). */
+async function readSse(res: Response, onEvent: (event: string, data: any) => void) {
+  if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    let idx: number;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const event = block.match(/^event: (.*)$/m)?.[1];
+      const data = block.match(/^data: (.*)$/m)?.[1];
+      if (event && data) onEvent(event, JSON.parse(data));
+    }
   }
 }
 
 function setChatBusy(busy: boolean) {
-  for (const s of ["#btn-review", "#btn-explain", "#chat-form button"]) ($(s) as HTMLButtonElement).disabled = busy;
+  for (const s of ["#btn-review", "#btn-explain", "#btn-patterns", "#btn-newchat", "#chat-form button"]) ($(s) as HTMLButtonElement).disabled = busy;
+}
+
+
+// ---------------- pattern reports ----------------
+
+const PATTERNS_QUESTION =
+  "Go through this report and tell me the two or three patterns in my play that cost me the most. For each, show me concrete examples from my games and tell me how to practise it.";
+
+function setMode(mode: "game" | "report") {
+  state.mode = mode;
+  $("#board-col").hidden = mode !== "game";
+  $("#report-col").hidden = mode !== "report";
+  if (mode === "report") {
+    state.live = null;
+    clearTimeout(liveTimer);
+  }
+}
+
+async function loadReports() {
+  try {
+    state.reports = await api<ReportListItem[]>("/api/reports");
+  } catch (e) {
+    status(`Could not load reports: ${(e as Error).message}`);
+  }
+  if (state.filter === "reports") renderGameList();
+}
+
+function filterText(f: ReportFilter) {
+  const src = f.source === "chesscom" ? "Chess.com" : f.source === "lichess" ? "Lichess" : f.source === "pgn" ? "PGN" : null;
+  return [`Last ${f.count}`, f.speed, src, f.color ? `as ${f.color}` : null].filter(Boolean).join(" · ");
+}
+
+function renderReportList() {
+  const ul = $("#game-list");
+  const items: Node[] = [
+    el("li", { class: "new-report", onClick: openReportDialog }, el("span", { class: "res draw" }, "+"), el("span", { class: "opp" }, "New pattern report…")),
+  ];
+  if (state.reportJob)
+    items.push(
+      el(
+        "li",
+        { class: state.mode === "report" && !state.report ? "active" : "", onClick: showReportJob },
+        el("span", { class: "res draw" }, "…"),
+        el("span", { class: "opp" }, filterText(state.reportJob.filter)),
+        el("span", { class: "meta" }, "being created"),
+      ),
+    );
+  for (const r of state.reports) {
+    const t = r.totals;
+    items.push(
+      el(
+        "li",
+        { class: state.mode === "report" && state.report?.id === r.id ? "active" : "", onClick: () => openReport(r.id) },
+        el("span", { class: "res draw" }, String(t.games)),
+        el("span", { class: "opp" }, filterText(r.filter)),
+        el("span", { class: "acc", title: "Average accuracy" }, `${t.accuracy}%`),
+        el("span", { class: "meta" }, `${new Date(r.createdAt).toLocaleString()} · +${t.wins} =${t.draws} −${t.losses} · ${t.blundersPerGame} ??/game`),
+      ),
+    );
+  }
+  if (!state.reports.length && !state.reportJob) items.push(el("li", { class: "empty" }, "No reports yet."));
+  ul.replaceChildren(...items);
+}
+
+async function openReport(id: string) {
+  try {
+    state.report = await api<Report & { title: string }>(`/api/reports/${encodeURIComponent(id)}`);
+  } catch (e) {
+    status(`Could not open the report: ${(e as Error).message}`);
+    return;
+  }
+  await loadChat(`report:${id}`);
+  setMode("report");
+  setDrawer(false);
+  history.replaceState(null, "", `#report:${encodeURIComponent(id)}`);
+  renderReport();
+  renderChat();
+  renderGameList();
+}
+
+function showReportJob() {
+  state.report = null;
+  setMode("report");
+  setDrawer(false);
+  renderReport();
+  renderChat();
+  renderGameList();
+}
+
+// ---- creating ----
+
+function readReportForm(): ReportFilter {
+  const f = $("#report-form") as HTMLFormElement;
+  const get = (n: string) => (f.elements.namedItem(n) as HTMLInputElement | HTMLSelectElement).value;
+  const out: ReportFilter = { count: Number(get("count")) || 20 };
+  if (get("speed")) out.speed = get("speed");
+  if (get("source")) out.source = get("source") as ReportFilter["source"];
+  if (get("color")) out.color = get("color") as ReportFilter["color"];
+  return out;
+}
+
+let previewReq = 0;
+async function previewReport() {
+  const req = ++previewReq;
+  const box = $("#report-preview");
+  const btn = $("#btn-create-report") as HTMLButtonElement;
+  try {
+    const p = await api<{ games: number; missing: number }>("/api/reports/preview", { method: "POST", body: JSON.stringify(readReportForm()) });
+    if (req !== previewReq) return;
+    btn.disabled = !p.games || !!state.reportJob;
+    box.textContent = !p.games
+      ? "No finished games of yours match. Check your usernames in Settings, or fetch games first."
+      : `${p.games} games match.` +
+        (p.missing
+          ? ` ${p.missing} still need the engine first at depth ${state.config?.batchDepth ?? 12} (roughly ${minutesFor(p.missing, state.config?.batchDepth ?? 12)}). You can keep using the app meanwhile.`
+          : " All are analysed already.") +
+        (state.reportJob ? " (Another report is still being created.)" : "");
+  } catch (e) {
+    if (req === previewReq) box.textContent = (e as Error).message;
+  }
+}
+
+function depthText(r: Pick<Report, "depth" | "maxDepth">): string {
+  return r.maxDepth && r.maxDepth !== r.depth ? `${r.depth}–${r.maxDepth}` : String(r.depth);
+}
+
+/** Rough time for analysing `games` games: ~1 min per game at depth 16, each depth step ~1.5× the work. */
+function minutesFor(games: number, depth: number): string {
+  const min = games * Math.pow(1.5, depth - 16);
+  return min < 1 ? "under a minute" : `${Math.round(min)} min`;
+}
+
+function openReportDialog() {
+  const d = $("#dlg-report") as HTMLDialogElement;
+  d.returnValue = "";
+  d.showModal();
+  previewReport();
+}
+
+async function createReport(filter: ReportFilter) {
+  if (state.reportJob) return;
+  state.reportJob = { filter, progress: null };
+  state.filter = "reports";
+  document.querySelectorAll<HTMLButtonElement>("#source-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.src === "reports"));
+  showReportJob();
+  let report: (Report & { title?: string }) | null = null;
+  try {
+    const res = await fetch("/api/reports", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(filter) });
+    let lastRender = 0;
+    await readSse(res, (event, data) => {
+      if (event === "progress") {
+        state.reportJob!.progress = data;
+        const now = performance.now();
+        if (now - lastRender > 200 && state.mode === "report" && !state.report) {
+          lastRender = now;
+          renderReport();
+        }
+        // A newly analysed game: show its accuracy in the list.
+        if (data.done && data.done === data.total) loadGames();
+      } else if (event === "done") report = data;
+      else if (event === "error") throw new Error(data.message);
+    });
+    if (!report) throw new Error("The report was not finished.");
+  } catch (e) {
+    state.reportJob.error = (e as Error).message;
+    if (state.mode === "report" && !state.report) renderReport();
+    status(`Report failed: ${(e as Error).message}`);
+    return;
+  }
+  const watching = state.mode === "report" && !state.report;
+  state.reportJob = null;
+  await Promise.all([loadReports(), loadGames()]);
+  const r = report as Report;
+  if (watching) {
+    await openReport(r.id);
+    ask(PATTERNS_QUESTION);
+  } else status(`Pattern report ready: open it from ☰ → Reports.`);
+}
+
+// ---- rendering ----
+
+const pctText = (x: number | null | undefined) => (x == null ? "–" : `${Math.round(x * 100)}%`);
+
+function card(label: string, value: Node | string, sub?: Node | string) {
+  return el("div", { class: "card" }, el("div", { class: "card-label" }, label), el("div", { class: "card-value" }, value), sub ? el("div", { class: "card-sub" }, sub) : "");
+}
+
+function section(title: string, hint: string | null, ...children: (Node | string | null | false)[]) {
+  return el("section", { class: "rsec" }, el("h3", {}, title, hint ? el("span", { class: "muted small" }, `  ${hint}`) : ""), ...children);
+}
+
+function exampleRow(e: Example, reportId: string) {
+  return el(
+    "li",
+    { class: "ex", onClick: () => openGame(e.gameId, e.ply, reportId), title: "Open this move on the board" },
+    el("span", { class: "ex-move" }, e.move),
+    el("span", { class: "c-blunder small" }, `−${Math.round(e.winLoss)}%`),
+    el("span", { class: "muted small ex-rest" }, [e.best ? `best ${e.best}` : null, e.note, `vs ${e.opponent}`, e.date.slice(0, 10), e.clock ? `⏱ ${e.clock}` : null].filter(Boolean).join(" · ")),
+  );
+}
+
+function exampleList(list: Example[], reportId: string, open = false) {
+  if (!list.length) return null;
+  const d = el("details", { class: "examples" }, el("summary", { class: "small" }, `${list.length} example${list.length > 1 ? "s" : ""}`), el("ul", {}, ...list.map((e) => exampleRow(e, reportId))));
+  d.open = open;
+  return d;
+}
+
+function bar(fraction: number, cls = "") {
+  return el("div", { class: "bar" }, el("div", { class: `bar-fill ${cls}`, style: `width:${Math.max(0, Math.min(1, fraction)) * 100}%` }));
+}
+
+function trendSvg(r: Report) {
+  const games = [...r.stats.games].reverse(); // oldest first
+  const NS = "http://www.w3.org/2000/svg";
+  const W = 100 * Math.max(games.length - 1, 1);
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `-30 -6 ${W + 60} 112`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  const mk = (tag: string, attrs: Record<string, string | number>, title?: string) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    if (title) {
+      const t = document.createElementNS(NS, "title");
+      t.textContent = title;
+      e.append(t);
+    }
+    svg.append(e);
+    return e;
+  };
+  const x = (i: number) => (games.length > 1 ? (i * W) / (games.length - 1) : W / 2);
+  const y = (acc: number) => 100 - acc;
+  for (const level of [50, 75, 90]) mk("line", { x1: -30, x2: W + 30, y1: y(level), y2: y(level), stroke: "#555", "stroke-width": 1, "vector-effect": "non-scaling-stroke", "stroke-dasharray": "2 4" });
+  mk("polyline", { points: games.map((g, i) => `${x(i)},${y(g.accuracy)}`).join(" "), fill: "none", stroke: "#9a958e", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke" });
+  games.forEach((g, i) => {
+    const color = g.result === "win" ? "#6fbf73" : g.result === "loss" ? "#e5534b" : "#9a958e";
+    // A wide invisible hit area: the dots themselves are squashed by the non-uniform scaling.
+    const hit = mk("rect", { x: x(i) - 40, y: -6, width: 80, height: 112, fill: "transparent", style: "cursor:pointer" }, `${g.date.slice(0, 10)} vs ${g.opponent}: ${g.result}, ${g.accuracy}%`);
+    hit.addEventListener("click", () => openGame(g.id, 0, r.id));
+    mk("line", { x1: x(i), x2: x(i), y1: y(g.accuracy), y2: y(g.accuracy), stroke: color, "stroke-width": 8, "stroke-linecap": "round", "vector-effect": "non-scaling-stroke", "pointer-events": "none" });
+  });
+  return el("div", { class: "trend" }, svg as unknown as Node, el("div", { class: "muted small trend-legend" }, "Accuracy per game, oldest → newest · green win, red loss, grey draw · click a game to open it"));
+}
+
+function renderReport() {
+  const col = $("#report-col");
+  const r = state.report;
+  if (!r) {
+    const job = state.reportJob;
+    if (!job) {
+      col.replaceChildren(el("div", { class: "muted" }, "Pick a report from ☰ → Reports, or create a new one."));
+      return;
+    }
+    const p = job.progress;
+    col.replaceChildren(
+      el("div", { class: "report-head" }, el("h2", {}, "Creating pattern report"), el("span", { class: "muted small" }, filterText(job.filter))),
+      job.error
+        ? el("div", { class: "c-blunder" }, job.error)
+        : el(
+            "div",
+            { class: "rsec" },
+            el("div", {}, p ? `Game ${p.game} of ${p.games}${p.cached ? " (already analysed)" : p.total ? `: Stockfish ${p.done}/${p.total} positions` : ""}` : "Selecting games…"),
+            el("div", { class: "progress" }, el("div", { style: `width:${p ? (100 * (p.game - 1 + (p.total ? p.done / p.total : 0))) / p.games : 0}%` })),
+            el("p", { class: "muted small" }, "Games that were analysed before are reused. You can open other games meanwhile; the report keeps going and appears under Reports when done."),
+          ),
+    );
+    return;
+  }
+
+  const s = r.stats;
+  const t = s.totals;
+  const id = r.id;
+  const phaseMax = Math.max(...Object.values(s.phases).map((p) => p.perMove), 0.1);
+  const typeTotal = s.mistakeTypes.reduce((a, m) => a + m.count, 0) || 1;
+  const missed = s.punish.chances - s.punish.taken;
+
+  const parts: (Node | null)[] = [
+    el(
+      "div",
+      { class: "report-head" },
+      el("h2", {}, "Patterns: ", r.title),
+      el("span", { class: "muted small" }, `${new Date(r.createdAt).toLocaleString()} · ${r.engine}, depth ${depthText(r)} · your moves only`),
+    ),
+    el(
+      "div",
+      { class: "cards" },
+      card("Score", `+${t.wins} =${t.draws} −${t.losses}`, `${t.games} games`),
+      card("Accuracy", `${t.accuracy}%`, `⚪ ${t.accuracyWhite ?? "–"}% · ⚫ ${t.accuracyBlack ?? "–"}%`),
+      card(
+        "Errors per game",
+        el("span", {}, el("span", { class: "c-inaccuracy" }, `${t.inaccuraciesPerGame}`), " / ", el("span", { class: "c-mistake" }, `${t.mistakesPerGame}`), " / ", el("span", { class: "c-blunder" }, `${t.blundersPerGame}`)),
+        "?! / ? / ??",
+      ),
+      card("Punished", s.punish.chances ? `${s.punish.taken}/${s.punish.chances}` : "–", "opponent mistakes"),
+    ),
+    s.games.length > 1 ? trendSvg(r) : null,
+
+    section(
+      "Where your win chances go",
+      "average win% lost per move",
+      el(
+        "div",
+        { class: "rows" },
+        ...(["opening", "middlegame", "endgame"] as const)
+          .filter((k) => s.phases[k].moves)
+          .flatMap((k) => {
+            const p = s.phases[k];
+            return [
+              el("span", { class: "row-label" }, k[0]!.toUpperCase() + k.slice(1)),
+              bar(p.perMove / phaseMax, "fill-loss"),
+              el("span", { class: "small" }, `${p.perMove}%`),
+              el(
+                "span",
+                { class: "muted small" },
+                `${p.moves} moves · `,
+                el("span", { class: "c-inaccuracy" }, `${p.inaccuracies}?!`),
+                " ",
+                el("span", { class: "c-mistake" }, `${p.mistakes}?`),
+                " ",
+                el("span", { class: "c-blunder" }, `${p.blunders}??`),
+              ),
+            ];
+          }),
+      ),
+    ),
+
+    section(
+      "Kinds of mistakes",
+      "your mistakes and blunders, sorted by a heuristic on the engine lines",
+      s.mistakeTypes.length
+        ? el(
+            "div",
+            { class: "types" },
+            ...s.mistakeTypes.map((m) =>
+              el(
+                "div",
+                { class: "type" },
+                el("div", { class: "rows" }, el("span", { class: "row-label wide" }, m.label), bar(m.count / typeTotal, "fill-mistake"), el("strong", { class: "small" }, String(m.count))),
+                exampleList(m.examples, id),
+              ),
+            ),
+          )
+        : el("div", { class: "muted small" }, "No mistakes or blunders. Nice."),
+    ),
+
+    section(
+      "Punishing your opponents' mistakes",
+      "after the opponent lost ≥10% win chance, did your next move keep it?",
+      s.punish.chances
+        ? el(
+            "div",
+            {},
+            el("div", { class: "rows" }, el("span", { class: "row-label" }, "Kept the gain"), bar(s.punish.taken / s.punish.chances, "fill-good"), el("strong", { class: "small" }, pctText(s.punish.taken / s.punish.chances))),
+            el("div", { class: "muted small" }, `${s.punish.taken} of ${s.punish.chances} chances taken, ${missed} missed.`),
+            exampleList(s.punish.missed, id),
+          )
+        : el("div", { class: "muted small" }, "Your opponents made no clear mistakes in these games."),
+    ),
+
+    section(
+      "Converting and defending",
+      null,
+      el(
+        "div",
+        { class: "rows" },
+        el("span", { class: "row-label" }, "Winning positions won"),
+        s.conversion.winning ? bar(s.conversion.converted / s.conversion.winning, "fill-good") : el("span"),
+        el("strong", { class: "small" }, `${s.conversion.converted}/${s.conversion.winning}`),
+        el("span", { class: "muted small" }, "reached ≥85% win chance after move 10"),
+        el("span", { class: "row-label" }, "Lost positions saved"),
+        s.conversion.losing ? bar(s.conversion.saved / s.conversion.losing, "fill-good") : el("span"),
+        el("strong", { class: "small" }, `${s.conversion.saved}/${s.conversion.losing}`),
+        el("span", { class: "muted small" }, "fell to ≤15% win chance"),
+      ),
+      s.conversion.spoiled.length
+        ? exampleList(
+            s.conversion.spoiled.map((e) => ({ ...e, note: `peak ${e.peak}%, ended in a ${e.result}` })),
+            id,
+          )
+        : null,
+    ),
+
+    s.time.movesWithClock
+      ? section(
+          "On the clock",
+          "mistakes + blunders per move",
+          el(
+            "div",
+            { class: "rows" },
+            el("span", { class: "row-label" }, "Enough time"),
+            bar(s.time.errorRateNormal ?? 0, "fill-mistake"),
+            el("strong", { class: "small" }, pctText(s.time.errorRateNormal)),
+            el("span", { class: "muted small" }, `${s.time.movesWithClock - s.time.lowTimeMoves} moves`),
+            el("span", { class: "row-label" }, "Low on time"),
+            bar(s.time.errorRateLow ?? 0, "fill-mistake"),
+            el("strong", { class: "small" }, pctText(s.time.errorRateLow)),
+            el("span", { class: "muted small" }, `${s.time.lowTimeMoves} moves (<10% of base time or <15s)`),
+          ),
+        )
+      : null,
+
+    section(
+      "Openings",
+      "your win% after move 12 (50% = equal)",
+      el(
+        "div",
+        { class: "table openings" },
+        ...["Opening", "", "Games", "W/D/L", "After move 12"].map((h) => el("span", { class: "h" }, h)),
+        ...s.openings.flatMap((o) => [
+          el("span", {}, o.name),
+          el("span", {}, o.color === "white" ? "⚪" : "⚫"),
+          el("span", {}, String(o.games)),
+          el("span", {}, el("span", { class: "c-best" }, String(o.wins)), "/", String(o.draws), "/", el("span", { class: "c-blunder" }, String(o.losses))),
+          el("span", { class: o.winAt12 == null ? "muted" : o.winAt12 < 40 ? "c-blunder" : o.winAt12 > 60 ? "c-best" : "" }, o.winAt12 == null ? "–" : `${o.winAt12}%`),
+        ]),
+      ),
+    ),
+
+    section(
+      "Games",
+      null,
+      el(
+        "ul",
+        { class: "report-games" },
+        ...s.games.map((g) =>
+          el(
+            "li",
+            { onClick: () => openGame(g.id, 0, id) },
+            el("span", { class: `res ${g.result}` }, g.result === "win" ? "W" : g.result === "loss" ? "L" : "½"),
+            el("span", {}, `${g.color === "white" ? "⚪" : "⚫"} vs ${g.opponent}${g.opponentRating ? ` (${g.opponentRating})` : ""}`),
+            el("span", { class: "small" }, `${g.accuracy}%`),
+            el(
+              "span",
+              { class: "small" },
+              el("span", { class: "c-mistake" }, `${g.mistakes}?`),
+              " ",
+              el("span", { class: "c-blunder" }, `${g.blunders}??`),
+            ),
+            el("span", { class: "muted small" }, `${g.date.slice(0, 10)}${g.opening ? " · " + g.opening : ""}`),
+          ),
+        ),
+      ),
+    ),
+  ];
+  col.replaceChildren(...parts.filter((x): x is Node => !!x));
 }
 
 // ---------------- dialogs ----------------
@@ -810,6 +1327,7 @@ function openSettings() {
   (f.elements.namedItem("lichessUser") as HTMLInputElement).value = cfg.lichessUser;
   (f.elements.namedItem("chesscomUser") as HTMLInputElement).value = cfg.chesscomUser;
   (f.elements.namedItem("depth") as HTMLInputElement).value = String(cfg.depth);
+  (f.elements.namedItem("batchDepth") as HTMLInputElement).value = String(cfg.batchDepth);
   (f.elements.namedItem("claudeModel") as HTMLInputElement).value = cfg.claudeModel;
   ($("#dlg-settings") as HTMLDialogElement).showModal();
 }
@@ -819,7 +1337,7 @@ async function saveSettings() {
   const get = (n: string) => (f.elements.namedItem(n) as HTMLInputElement).value.trim();
   state.config = await api<Config>("/api/config", {
     method: "PUT",
-    body: JSON.stringify({ lichessUser: get("lichessUser"), chesscomUser: get("chesscomUser"), depth: Number(get("depth")), claudeModel: get("claudeModel") }),
+    body: JSON.stringify({ lichessUser: get("lichessUser"), chesscomUser: get("chesscomUser"), depth: Number(get("depth")), batchDepth: Number(get("batchDepth")), claudeModel: get("claudeModel") }),
   });
   await loadGames(); // user colours may have changed
 }
@@ -912,9 +1430,13 @@ async function init() {
         : "Explain the last move shown on the board: what was the idea, was it good or bad and why, and what should have been played?",
     ),
   );
-  $("#btn-newchat").addEventListener("click", () => {
-    if (state.game) state.chats.delete(state.game.id);
-    renderChat();
+  $("#btn-newchat").addEventListener("click", newConversation);
+  $("#btn-patterns").addEventListener("click", () => ask(PATTERNS_QUESTION));
+  $("#btn-newreport").addEventListener("click", openReportDialog);
+  const rf = $("#report-form") as HTMLFormElement;
+  rf.addEventListener("input", previewReport);
+  $("#dlg-report").addEventListener("close", () => {
+    if (($("#dlg-report") as HTMLDialogElement).returnValue === "create") createReport(readReportForm());
   });
   const input = $("#chat-input") as HTMLTextAreaElement;
   $("#chat-form").addEventListener("submit", (e) => {
@@ -943,7 +1465,7 @@ async function init() {
       e.preventDefault();
       return;
     }
-    if (drawerOpen()) return;
+    if (drawerOpen() || state.mode !== "game") return;
     if (e.key === "ArrowLeft") nav("prev");
     else if (e.key === "ArrowRight") nav("next");
     else if (e.key === "ArrowUp" || e.key === "Home") nav("start");
@@ -962,12 +1484,13 @@ async function init() {
   if (!st.claude) notes.push("⚠ `claude` CLI not found: the coach won't work");
   status(notes.join(" · "));
 
-  await loadGames();
+  await Promise.all([loadGames(), loadReports()]);
   update();
   renderChat();
   const [hashId, hashPly] = location.hash.slice(1).split("@");
   const fromHash = decodeURIComponent(hashId ?? "");
-  if (fromHash && state.games.some((g) => g.id === fromHash)) openGame(fromHash, Number(hashPly) || 0);
+  if (fromHash.startsWith("report:") && state.reports.some((r) => r.id === fromHash.slice(7))) openReport(fromHash.slice(7));
+  else if (fromHash && state.games.some((g) => g.id === fromHash)) openGame(fromHash, Number(hashPly) || 0);
   else if (!st.config.lichessUser && !st.config.chesscomUser) openSettings();
   else setDrawer(true); // nothing open yet: show the games
 }

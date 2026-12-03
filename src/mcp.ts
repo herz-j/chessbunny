@@ -9,7 +9,8 @@ import { z } from "zod";
 import { Chess } from "chess.js";
 import { loadConfig } from "./core/config.ts";
 import { getGame, importPgn, listGames, refreshGames, userColor, type Source } from "./core/games.ts";
-import { analysePosition, formatScore, getOrAnalyse, loadAnalysis, type GameAnalysis } from "./core/analysis.ts";
+import { analysePosition, formatScore, getOrAnalyse, loadAnalysis } from "./core/analysis.ts";
+import { computePatterns, patternsText, type PatternInput } from "./core/patterns.ts";
 import { gameHeader, gameListLine, moveDetail, reviewText } from "./core/report.ts";
 import { shutdownEngines } from "./core/engine.ts";
 
@@ -167,7 +168,7 @@ server.registerTool(
   "get_player_stats",
   {
     description:
-      "Aggregate the user's performance over their already-analysed games: accuracy, blunders/mistakes per phase (opening/middlegame/endgame), results by colour and opening, and the costliest moments. Use this to find recurring weaknesses.",
+      "Patterns in the user's own play over their already-analysed recent games: accuracy, errors per phase, kinds of mistakes (dropped material, missed tactics, mates), how often they punish opponent errors, conversion of winning positions, play under time pressure, and results by opening, with example moves (game id + ply). Use this to find recurring weaknesses.",
     inputSchema: {
       limit: z.number().int().min(1).max(200).default(30).describe("Consider at most this many recent games"),
       source: z.enum(["lichess", "chesscom", "pgn"]).optional(),
@@ -176,52 +177,14 @@ server.registerTool(
   async ({ limit, source }) => {
     const cfg = await loadConfig();
     const games = (await listGames(source as Source | undefined)).slice(0, limit);
-    const rows: { g: (typeof games)[number]; a: GameAnalysis; me: "white" | "black" }[] = [];
+    const rows: PatternInput[] = [];
     for (const g of games) {
-      const me = userColor(g, cfg);
-      const a = me && (await loadAnalysis(g.id));
-      if (me && a) rows.push({ g, a, me });
+      const color = userColor(g, cfg);
+      const analysis = color && g.result !== "*" && (await loadAnalysis(g.id));
+      if (color && analysis) rows.push({ game: g, analysis, color });
     }
     if (!rows.length) return text(`None of the ${games.length} most recent games has been analysed yet. Analyse some with get_game_review first.`);
-
-    const phase: Record<string, { moves: number; inacc: number; mist: number; blund: number; lost: number }> = {};
-    const openings: Record<string, { n: number; w: number; d: number; l: number }> = {};
-    const byColor = { white: { n: 0, acc: 0 }, black: { n: 0, acc: 0 } };
-    const worst: string[] = [];
-    let missedMates = 0;
-    for (const { g, a, me } of rows) {
-      const c = me === "white" ? "w" : "b";
-      byColor[me].n++;
-      byColor[me].acc += a.summary[me].accuracy;
-      const won = (me === "white" && g.result === "1-0") || (me === "black" && g.result === "0-1");
-      const o = (openings[g.opening ?? "Unknown"] ??= { n: 0, w: 0, d: 0, l: 0 });
-      o.n++;
-      if (g.result === "1/2-1/2") o.d++;
-      else if (won) o.w++;
-      else o.l++;
-      for (const m of a.moves.filter((m) => m.color === c)) {
-        const p = (phase[m.phase] ??= { moves: 0, inacc: 0, mist: 0, blund: 0, lost: 0 });
-        p.moves++;
-        p.lost += m.winLoss;
-        if (m.classification === "inaccuracy") p.inacc++;
-        if (m.classification === "mistake") p.mist++;
-        if (m.classification === "blunder") {
-          p.blund++;
-          worst.push(`${g.id} ply ${m.ply}: ${m.moveNumber}${m.color === "w" ? "." : "..."}${m.san}?? (-${m.winLoss}% , best ${m.best?.san ?? "?"}) [${m.phase}${m.clock ? `, clock ${m.clock}` : ""}]`);
-        }
-        if (m.tags.includes("missed-mate")) missedMates++;
-      }
-    }
-    const out = [`Analysed games considered: ${rows.length} (of ${games.length} recent)`];
-    for (const c of ["white", "black"] as const)
-      if (byColor[c].n) out.push(`As ${c}: ${byColor[c].n} games, avg accuracy ${(byColor[c].acc / byColor[c].n).toFixed(1)}%`);
-    out.push("", "By phase (user's moves):");
-    for (const [k, p] of Object.entries(phase))
-      out.push(`  ${k}: ${p.moves} moves, ${p.inacc} inaccuracies, ${p.mist} mistakes, ${p.blund} blunders, avg win% lost per move ${(p.lost / p.moves).toFixed(2)}`);
-    out.push(`Missed forced mates: ${missedMates}`, "", "Openings (W/D/L):");
-    for (const [k, o] of Object.entries(openings).sort((a, b) => b[1].n - a[1].n)) out.push(`  ${k}: ${o.w}/${o.d}/${o.l}`);
-    if (worst.length) out.push("", "Blunders:", ...worst.slice(0, 25).map((w) => "  " + w));
-    return text(out.join("\n"));
+    return text(`Analysed games considered: ${rows.length} (of ${games.length} recent)\n\n${patternsText(computePatterns(rows))}`);
   },
 );
 
