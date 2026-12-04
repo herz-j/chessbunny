@@ -266,8 +266,12 @@ function renderBoard() {
   const turn: Color = chess.turn() === "w" ? "white" : "black";
   const shapes: DrawShape[] = [];
   if (($("#opt-arrows") as HTMLInputElement).checked) {
+    // On a reviewed game's main line, show the engine's choice for the move that led here,
+    // so it can be compared with the move actually played (highlighted as the last move).
+    // Elsewhere (variations, analysis boards, start position) show the live engine's best next move.
+    const reviewed = !!state.analysis && !state.variation;
     const liveTop = state.live?.fen === fen ? state.live.lines[0] : undefined;
-    const bestUci = liveTop?.uci[0] ?? (!state.variation ? state.analysis?.moves[state.ply]?.best?.uci : undefined);
+    const bestUci = reviewed && state.ply > 0 ? state.analysis!.moves[state.ply - 1]?.best?.uci : liveTop?.uci[0];
     if (bestUci) shapes.push({ orig: bestUci.slice(0, 2) as Key, dest: bestUci.slice(2, 4) as Key, brush: "green" });
   }
   // Animate single steps only; jumps (opening a game, clicking a far-away move) render instantly.
