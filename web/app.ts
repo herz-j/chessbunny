@@ -13,6 +13,7 @@ import type { Score } from "../src/core/engine.ts";
 import type { Config } from "../src/core/config.ts";
 import type { BatchProgress, Report, ReportFilter, ReportListItem } from "../src/core/reports.ts";
 import type { Example } from "../src/core/patterns.ts";
+import type { Study, StudyListItem } from "../src/core/studies.ts";
 
 // ---------------- types & state ----------------
 
@@ -50,23 +51,44 @@ const state = {
   /** Coach chats by key (game id, or "report:<id>"), loaded from the server (data/chats) when opened. */
   chats: new Map<string, ChatMsg[]>(),
   chatBusy: false,
-  /** What the page shows: one game on the board, or a multi-game pattern report. */
-  mode: "game" as "game" | "report",
+  /** What the page shows: one game on the board, a multi-game pattern report, or a free analysis board. */
+  mode: "game" as Mode,
   reports: [] as ReportListItem[],
   report: null as (Report & { title: string }) | null,
   /** A report being built (games being analysed). */
   reportJob: null as { filter: ReportFilter; progress: BatchProgress | null; error?: string } | null,
   /** Set when a game was opened from a report, for the "back to report" link. */
   returnToReport: null as string | null,
+  studies: [] as StudyListItem[],
+  /** The analysis board on screen (mode "study"); its main line is state.plies. */
+  study: null as Study | null,
+  /** Setting up a position for a new board (mode "study", no study yet). */
+  editor: null as Editor | null,
 };
+
+type Mode = "game" | "report" | "study";
+type PieceRole = "king" | "queen" | "rook" | "bishop" | "knight" | "pawn";
+interface Editor {
+  board: string; // FEN piece placement
+  turn: "w" | "b";
+  castling: { K: boolean; Q: boolean; k: boolean; q: boolean };
+  /** Clicking a square places this piece, or deletes with "delete"; null = drag pieces around. */
+  tool: { role: PieceRole; color: Color } | "delete" | null;
+  title: string;
+  notes: string;
+  orientation: Color | null;
+  error: string | null;
+}
 
 /** Chat key of what is on screen. */
 function chatKey(): string | null {
   if (state.mode === "report") return state.report ? `report:${state.report.id}` : null;
+  if (state.mode === "study") return state.study ? `study:${state.study.id}` : null;
   return state.game?.id ?? null;
 }
 
 function chatUrl(key: string): string {
+  if (key.startsWith("study:")) return `/api/studies/${encodeURIComponent(key.slice(6))}/chat`;
   return key.startsWith("report:") ? `/api/reports/${encodeURIComponent(key.slice(7))}/chat` : `/api/games/${encodeURIComponent(key)}/chat`;
 }
 
@@ -127,9 +149,14 @@ const LABEL: Record<string, string> = {
   forced: "Only move",
 };
 
+/** "12. Nf3" / "12... Nf6" for the main-line move at `ply`. */
 function moveLabel(ply: number, san: string) {
-  const fen = ply === 1 ? state.startFen : state.plies[ply - 2]!.fen;
-  const [, turn, , , , num] = fen.split(" ");
+  return labelFrom(ply === 1 ? state.startFen : state.plies[ply - 2]!.fen, san);
+}
+
+/** Move label from the position the move is played in (works for side lines past the main line too). */
+function labelFrom(fenBefore: string, san: string) {
+  const [, turn, , , , num] = fenBefore.split(" ");
   return `${num}${turn === "w" ? "." : "..."} ${san}`;
 }
 
@@ -179,7 +206,8 @@ function storedScore(): Score | null {
   return a.moves[state.ply - 1]?.evalAfter ?? null;
 }
 
-const liveWanted = () => !!state.variation || ($("#opt-live") as HTMLInputElement).checked;
+// Analysis boards have no stored review, so the engine always runs there.
+const liveWanted = () => !state.editor && (!!state.variation || state.mode === "study" || ($("#opt-live") as HTMLInputElement).checked);
 
 // ---------------- board ----------------
 
@@ -198,6 +226,7 @@ function legalDests(fen: string): Map<Key, Key[]> {
 }
 
 function onUserMove(orig: Key, dest: Key) {
+  if (state.editor) return; // free placement: handled by the board's change event
   const fen = currentFen();
   const chess = new Chess(fen);
   const piece = chess.get(orig as Square);
@@ -213,6 +242,11 @@ function onUserMove(orig: Key, dest: Key) {
   const v = state.variation;
   if (!v && state.plies[state.ply]?.uci === ply.uci) {
     state.ply++; // played the game move: just step forward
+  } else if (!v && state.study && state.ply === state.plies.length) {
+    // At the end of an analysis board's main line: the move extends it.
+    state.plies.push(ply);
+    state.ply++;
+    saveStudyMoves();
   } else if (v) {
     if (v.moves[v.idx]?.uci === ply.uci) v.idx++;
     else {
@@ -226,6 +260,7 @@ function onUserMove(orig: Key, dest: Key) {
 }
 
 function renderBoard() {
+  if (state.editor) return renderEditorBoard();
   const fen = currentFen();
   const chess = new Chess(fen);
   const turn: Color = chess.turn() === "w" ? "white" : "black";
@@ -249,6 +284,7 @@ function renderBoard() {
     lastMove: currentLastMove(),
     check: chess.inCheck() ? turn : false,
     movable: { free: false, color: turn, dests: legalDests(fen), showDests: true },
+    draggable: { enabled: true, deleteOnDropOff: false },
     drawable: { autoShapes: shapes },
   });
 }
@@ -359,13 +395,29 @@ function renderVariationBar() {
   if (!v) return;
   const base = v.fromPly === 0 ? "start" : moveLabel(v.fromPly, state.plies[v.fromPly - 1]!.san);
   const parts: (Node | string)[] = [el("span", { class: "muted small" }, `Variation after ${base}:`)];
+  const baseFen = v.fromPly === 0 ? state.startFen : state.plies[v.fromPly - 1]!.fen;
   v.moves.forEach((m, i) => {
-    const absPly = v.fromPly + i + 1;
-    const prefix = absPly % 2 === 1 || i === 0 ? moveLabel(absPly, "").trim() + " " : "";
+    const before = i === 0 ? baseFen : v.moves[i - 1]!.fen;
+    const prefix = i === 0 || before.split(" ")[1] === "w" ? labelFrom(before, "").trim() + " " : "";
     parts.push(el("span", { class: "vmove" + (i + 1 === v.idx ? " current" : ""), onClick: () => ((v.idx = i + 1), update()) }, prefix + m.san));
   });
-  parts.push(el("span", { class: "spacer" }), el("button", { class: "small", onClick: exitVariation }, "Back to game"));
+  parts.push(
+    el("span", { class: "spacer" }),
+    state.study ? el("button", { class: "small", onClick: promoteVariation, title: "Replace the main line from here with this side line" }, "Make main line") : "",
+    el("button", { class: "small", onClick: exitVariation }, state.study ? "Back to main line" : "Back to game"),
+  );
   bar.replaceChildren(...parts);
+}
+
+/** Analysis boards: the side line (up to the shown move) becomes the main line. */
+function promoteVariation() {
+  const v = state.variation;
+  if (!v || !state.study) return;
+  state.plies = [...state.plies.slice(0, v.fromPly), ...v.moves];
+  state.ply = v.fromPly + v.idx;
+  state.variation = null;
+  saveStudyMoves();
+  update();
 }
 
 function exitVariation() {
@@ -422,6 +474,7 @@ function outcome(g: ListItem): "win" | "loss" | "draw" | null {
 function renderGameList() {
   const ul = $("#game-list");
   if (state.filter === "reports") return renderReportList();
+  if (state.filter === "studies") return renderStudyList();
   const games = state.games.filter((g) => state.filter === "all" || g.source === state.filter);
   if (!games.length) {
     ul.replaceChildren(
@@ -521,8 +574,9 @@ function startAnalysis(force: boolean) {
 function renderHead() {
   const g = state.game;
   const head = $("#game-head");
+  if (state.mode === "study") return renderStudyHead();
   if (!g) {
-    head.replaceChildren(el("span", { class: "muted" }, "Open the ☰ menu to pick a game."));
+    head.replaceChildren(el("span", { class: "muted" }, "Open the ☰ menu to pick a game, or start a new analysis board (n)."));
     return;
   }
   const date = new Date(g.date).toLocaleString();
@@ -541,6 +595,7 @@ function renderHead() {
 
 function renderSummary() {
   const box = $("#summary");
+  if (state.mode === "study") return renderStudySummary();
   const g = state.game;
   if (!g) {
     box.replaceChildren(el("span", { class: "muted" }, "No game selected."));
@@ -660,6 +715,7 @@ function renderMoves() {
 
 function renderMoveInfo() {
   const box = $("#move-info");
+  if (state.mode === "study") return renderStudyMoveInfo();
   const a = state.analysis;
   if (state.variation || state.ply === 0 || !a) {
     box.replaceChildren(
@@ -698,9 +754,22 @@ function renderMoveInfo() {
 }
 
 function update() {
-  if (state.mode !== "game") return;
+  if (state.mode === "report") return;
+  $("#board-col").classList.toggle("editing", !!state.editor);
+  ($("#btn-analyse-here") as HTMLButtonElement).hidden = state.mode !== "game" || !state.game;
+  if (state.editor) {
+    renderHead();
+    renderBoard();
+    renderEditorPanel();
+    return;
+  }
+  $("#editor-panel").hidden = true;
+  ($("#opt-live").parentElement as HTMLElement).hidden = state.mode === "study"; // always on there
+  $("#graph").hidden = state.mode === "study"; // no stored review to plot
   // Keep game + ply in the URL so a reload (or bookmark) returns to the same position.
-  if (state.game) history.replaceState(null, "", `#${encodeURIComponent(state.game.id)}@${state.variation ? state.variation.fromPly : state.ply}`);
+  const plyNow = state.variation ? state.variation.fromPly : state.ply;
+  if (state.study) history.replaceState(null, "", `#study:${encodeURIComponent(state.study.id)}@${plyNow}`);
+  else if (state.game) history.replaceState(null, "", `#${encodeURIComponent(state.game.id)}@${state.variation ? state.variation.fromPly : state.ply}`);
   renderHead();
   renderBoard();
   renderEvalBar();
@@ -756,14 +825,24 @@ function renderChat() {
   const log = $("#chat-log");
   const key = chatKey();
   const isReport = state.mode === "report";
+  const isStudy = state.mode === "study";
   $("#btn-patterns").hidden = !isReport;
-  $("#btn-review").hidden = isReport;
+  $("#btn-review").hidden = isReport || isStudy;
   $("#btn-explain").hidden = isReport;
+  $("#btn-assess").hidden = !isStudy;
   ($("#chat-input") as HTMLTextAreaElement).placeholder = isReport
     ? "Ask about your patterns… (Enter to send, Shift+Enter for newline)"
-    : "Ask about this position or game… (Enter to send, Shift+Enter for newline)";
+    : isStudy
+      ? "Ask about this position, a plan, or an idea you want to try… (Enter to send, Shift+Enter for newline)"
+      : "Ask about this position or game… (Enter to send, Shift+Enter for newline)";
   if (!key) {
-    log.replaceChildren(el("div", { class: "muted small" }, isReport ? "The coach can discuss the report once it is ready." : "Open a game to talk about it."));
+    log.replaceChildren(
+      el(
+        "div",
+        { class: "muted small" },
+        isReport ? "The coach can discuss the report once it is ready." : isStudy ? "Set up the position, then start the board to talk about it." : "Open a game to talk about it.",
+      ),
+    );
     return;
   }
   const c = chatFor(key);
@@ -774,7 +853,9 @@ function renderChat() {
         { class: "muted small" },
         isReport
           ? "Ask the coach about the patterns in these games. It sees the whole report, and can look up any of the games and run the engine itself."
-          : "Ask the coach anything about this game. It sees the Stockfish review and the position on the board, and can run the engine itself. Runs `claude -p` on your machine, using your Claude subscription.",
+          : isStudy
+            ? "Discuss this board with the coach: plans, candidate moves, an opening idea, or a scenario you want to understand. It sees the moves and the position on the board, and checks its claims with Stockfish."
+            : "Ask the coach anything about this game. It sees the Stockfish review and the position on the board, and can run the engine itself. Runs `claude -p` on your machine, using your Claude subscription.",
       ),
     );
     return;
@@ -801,7 +882,7 @@ async function ask(question: string) {
   const key = chatKey();
   if (!key || state.chatBusy || !question.trim()) return;
   const c = chatFor(key);
-  const v = state.mode === "game" ? state.variation : null;
+  const v = state.mode !== "report" ? state.variation : null;
   c.push({ role: "user", text: question, tools: [] });
   const reply: ChatMsg = { role: "assistant", text: "", tools: [], pending: true };
   c.push(reply);
@@ -816,7 +897,7 @@ async function ask(question: string) {
         key.startsWith("report:")
           ? { reportId: key.slice(7), question }
           : {
-              gameId: key,
+              ...(key.startsWith("study:") ? { studyId: key.slice(6) } : { gameId: key }),
               question,
               ply: v ? v.fromPly : state.ply,
               variation: v && v.idx > 0 ? { fromPly: v.fromPly, moves: v.moves.slice(0, v.idx).map((m) => m.san), fen: currentFen() } : undefined,
@@ -871,7 +952,7 @@ async function readSse(res: Response, onEvent: (event: string, data: any) => voi
 }
 
 function setChatBusy(busy: boolean) {
-  for (const s of ["#btn-review", "#btn-explain", "#btn-patterns", "#btn-newchat", "#chat-form button"]) ($(s) as HTMLButtonElement).disabled = busy;
+  for (const s of ["#btn-review", "#btn-explain", "#btn-assess", "#btn-patterns", "#btn-newchat", "#chat-form button"]) ($(s) as HTMLButtonElement).disabled = busy;
 }
 
 
@@ -880,9 +961,13 @@ function setChatBusy(busy: boolean) {
 const PATTERNS_QUESTION =
   "Go through this report and tell me the two or three patterns in my play that cost me the most. For each, show me concrete examples from my games and tell me how to practise it.";
 
-function setMode(mode: "game" | "report") {
+function setMode(mode: Mode) {
   state.mode = mode;
-  $("#board-col").hidden = mode !== "game";
+  if (mode !== "study") {
+    state.study = null;
+    state.editor = null;
+  }
+  $("#board-col").hidden = mode === "report";
   $("#report-col").hidden = mode !== "report";
   if (mode === "report") {
     state.live = null;
@@ -1319,6 +1404,548 @@ function renderReport() {
   col.replaceChildren(...parts.filter((x): x is Node => !!x));
 }
 
+// ---------------- analysis boards ----------------
+
+const ASSESS_QUESTION =
+  "What's going on in the position on the board? Who stands better and why, what are the plans for both sides, and which candidate moves should the side to move consider?";
+
+async function loadStudies() {
+  try {
+    state.studies = await api<StudyListItem[]>("/api/studies");
+  } catch (e) {
+    status(`Could not load analysis boards: ${(e as Error).message}`);
+  }
+  if (state.filter === "studies") renderGameList();
+}
+
+function showListTab(src: string) {
+  state.filter = src;
+  document.querySelectorAll<HTMLButtonElement>("#source-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.src === src));
+  renderGameList();
+}
+
+function renderStudyList() {
+  const ul = $("#game-list");
+  const items: Node[] = [
+    el("li", { class: "new-report", onClick: openStudyDialog }, el("span", { class: "res draw" }, "+"), el("span", { class: "opp" }, "New analysis board…")),
+  ];
+  for (const s of state.studies) {
+    const start = s.from ? "from a game" : s.startFen.startsWith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w") ? "start position" : "custom position";
+    items.push(
+      el(
+        "li",
+        { class: state.mode === "study" && state.study?.id === s.id ? "active" : "", onClick: () => openStudy(s.id) },
+        el("span", { class: "res draw" }, "♟"),
+        el("span", { class: "opp" }, s.title),
+        el("span", { class: "acc" }, ""),
+        el("span", { class: "meta" }, `${new Date(s.updatedAt).toLocaleString()} · ${start} · ${s.moves} move${s.moves === 1 ? "" : "s"}`),
+      ),
+    );
+  }
+  if (!state.studies.length) items.push(el("li", { class: "empty" }, "No analysis boards yet. Start one to play through ideas and discuss them with the coach."));
+  ul.replaceChildren(...items);
+}
+
+async function openStudy(id: string, ply?: number) {
+  let s: Study;
+  try {
+    s = await api<Study>(`/api/studies/${encodeURIComponent(id)}`);
+  } catch (e) {
+    status(`Could not open the board: ${(e as Error).message}`);
+    return;
+  }
+  await loadChat(`study:${id}`);
+  setMode("study");
+  state.study = s;
+  state.game = null;
+  state.analysis = null;
+  state.analysing = null;
+  state.userColor = null;
+  state.returnToReport = null;
+  state.variation = null;
+  state.live = null;
+  state.startFen = s.startFen;
+  state.plies = playLine(s.startFen, s.moves);
+  state.ply = Math.min(ply ?? state.plies.length, state.plies.length);
+  state.orientation = s.orientation;
+  lastBoardFen = null;
+  setDrawer(false);
+  renderGameList();
+  update();
+  renderChat();
+}
+
+// Saves run one after another, so a slow request can't overwrite a newer main line.
+let studySaves: Promise<unknown> = Promise.resolve();
+
+function patchStudy(patch: Partial<Pick<Study, "title" | "notes" | "moves" | "orientation">>) {
+  const s = state.study;
+  if (!s) return;
+  Object.assign(s, patch);
+  const item = state.studies.find((x) => x.id === s.id);
+  if (item) {
+    if (patch.title) item.title = patch.title;
+    if (patch.moves) item.moves = patch.moves.length;
+    item.updatedAt = new Date().toISOString();
+  }
+  studySaves = studySaves
+    .then(() => api(`/api/studies/${encodeURIComponent(s.id)}`, { method: "PUT", body: JSON.stringify(patch) }))
+    .catch((e) => status(`Could not save the board: ${(e as Error).message}`));
+}
+
+function saveStudyMoves() {
+  patchStudy({ moves: state.plies.map((p) => p.san) });
+}
+
+function flipBoard() {
+  state.orientation = state.orientation === "white" ? "black" : "white";
+  if (state.study) patchStudy({ orientation: state.orientation });
+  update();
+}
+
+function renderStudyHead() {
+  const head = $("#game-head");
+  const e = state.editor;
+  if (e) {
+    head.replaceChildren(el("span", {}, el("strong", {}, "Set up a position"), el("span", { class: "muted small" }, `  ${e.title || "new analysis board"}`)));
+    return;
+  }
+  const s = state.study;
+  if (!s) return head.replaceChildren();
+  const from = s.from;
+  head.replaceChildren(
+    el(
+      "span",
+      {},
+      el("strong", {}, s.title),
+      el("button", { class: "small back", style: "margin-left:8px", onClick: renameStudy, title: "Rename this board" }, "Rename"),
+      el("button", { class: "small back", onClick: deleteStudy, title: "Delete this board and its chat" }, "Delete"),
+    ),
+    el(
+      "span",
+      { class: "muted small" },
+      "Analysis board",
+      from ? " · " : "",
+      from ? el("a", { href: "#", onClick: (ev: Event) => (ev.preventDefault(), openGame(from.gameId, from.ply)) }, `from your game, after ${from.label}`) : "",
+    ),
+  );
+}
+
+function renameStudy() {
+  const s = state.study;
+  if (!s) return;
+  const t = prompt("Name of this analysis board", s.title)?.trim();
+  if (!t) return;
+  patchStudy({ title: t });
+  renderStudyHead();
+  renderGameList();
+}
+
+async function deleteStudy() {
+  const s = state.study;
+  if (!s || !confirm(`Delete the analysis board "${s.title}" and its coach chat?`)) return;
+  try {
+    await api(`/api/studies/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+  } catch (e) {
+    status(`Could not delete the board: ${(e as Error).message}`);
+    return;
+  }
+  state.chats.delete(`study:${s.id}`);
+  state.studies = state.studies.filter((x) => x.id !== s.id);
+  history.replaceState(null, "", location.pathname);
+  setMode("game");
+  state.game = null;
+  state.analysis = null;
+  state.plies = [];
+  state.ply = 0;
+  state.startFen = new Chess().fen();
+  update();
+  renderChat();
+  showListTab("studies");
+  setDrawer(true);
+}
+
+function studyPgn(s: Study): string {
+  const chess = new Chess(s.startFen);
+  for (const p of state.plies) chess.move(p.san);
+  chess.setHeader("Event", s.title);
+  return chess.pgn();
+}
+
+let notesTimer: ReturnType<typeof setTimeout> | undefined;
+
+function renderStudySummary() {
+  const box = $("#summary");
+  const s = state.study;
+  if (!s) return box.replaceChildren();
+  // Keep the textarea while the user types in it (the summary re-renders on every move).
+  const existing = box.querySelector<HTMLTextAreaElement>("textarea.study-notes");
+  if (existing && existing.dataset.study === s.id && document.activeElement === existing) return;
+  const notes = el("textarea", {
+    class: "study-notes",
+    rows: 3,
+    "data-study": s.id,
+    placeholder: "What do you want to look at here? The coach sees these notes when a new conversation starts.",
+  });
+  notes.value = s.notes;
+  notes.addEventListener("input", () => {
+    clearTimeout(notesTimer);
+    const id = s.id;
+    notesTimer = setTimeout(() => state.study?.id === id && patchStudy({ notes: notes.value }), 500);
+  });
+  const copy = (label: string, text: () => string) =>
+    el(
+      "button",
+      {
+        class: "small",
+        onClick: async (ev: Event) => {
+          const b = ev.currentTarget as HTMLButtonElement;
+          await navigator.clipboard.writeText(text());
+          b.textContent = "Copied ✓";
+          setTimeout(() => (b.textContent = label), 1200);
+        },
+      },
+      label,
+    );
+  box.replaceChildren(
+    el("div", { class: "muted small" }, "Notes for the coach"),
+    notes,
+    el("div", { class: "study-tools" }, copy("Copy FEN", currentFen), copy("Copy PGN", () => studyPgn(s))),
+  );
+}
+
+function renderStudyMoveInfo() {
+  const box = $("#move-info");
+  const parts: (Node | string)[] = [];
+  if (state.variation) parts.push(el("span", { class: "muted small" }, "Side line. “Make main line” keeps it, or go back to the main line. Ask the coach about it any time."));
+  else if (!state.plies.length) parts.push(el("span", { class: "muted small" }, "Drag a piece to play the first move. Stockfish evaluates every position; the coach can discuss any of them."));
+  else if (state.ply < state.plies.length)
+    parts.push(
+      el("span", { class: "muted small" }, "A different move here starts a side line.  "),
+      el("button", { class: "small", onClick: truncateStudy, title: "Delete the main line after this position" }, "Delete moves after this"),
+    );
+  else parts.push(el("span", { class: "muted small" }, "Moves you play here extend the main line. Use ← → to step through it."));
+  box.replaceChildren(...parts);
+}
+
+function truncateStudy() {
+  if (!state.study || state.variation) return;
+  state.plies = state.plies.slice(0, state.ply);
+  saveStudyMoves();
+  update();
+}
+
+// ---- creating ----
+
+function openStudyDialog() {
+  const d = $("#dlg-study") as HTMLDialogElement;
+  const f = $("#study-form") as HTMLFormElement;
+  f.reset();
+  $("#study-error").textContent = "";
+  $("#study-fen-row").hidden = true;
+  d.showModal();
+}
+
+function readStudyForm() {
+  const f = $("#study-form") as HTMLFormElement;
+  const get = (n: string) => (f.elements.namedItem(n) as HTMLInputElement).value.trim();
+  const start = (f.querySelector<HTMLInputElement>('input[name="start"]:checked')?.value ?? "standard") as "standard" | "setup" | "fen";
+  return { title: get("title"), notes: get("notes"), orientation: (get("orientation") || null) as Color | null, start, fen: get("fen") };
+}
+
+async function submitStudyDialog() {
+  const f = readStudyForm();
+  if (f.start === "setup") {
+    ($("#dlg-study") as HTMLDialogElement).close();
+    startEditor(f.title, f.notes, f.orientation);
+    return;
+  }
+  if (f.start === "fen" && !f.fen) {
+    $("#study-error").textContent = "Paste a FEN, or pick another start.";
+    return;
+  }
+  try {
+    const s = await api<Study>("/api/studies", {
+      method: "POST",
+      body: JSON.stringify({ title: f.title, notes: f.notes, orientation: f.orientation, startFen: f.start === "fen" ? f.fen : undefined }),
+    });
+    ($("#dlg-study") as HTMLDialogElement).close();
+    state.studies.unshift({ ...s, moves: s.moves.length });
+    await openStudy(s.id);
+  } catch (e) {
+    $("#study-error").textContent = (e as Error).message;
+  }
+}
+
+/** Game view: copy the moves up to the position on the board into a new analysis board. */
+async function analyseFromHere() {
+  const g = state.game;
+  if (!g || state.mode !== "game") return;
+  const v = state.variation;
+  const base = v ? v.fromPly : state.ply;
+  const moves = [...state.plies.slice(0, base), ...(v ? v.moves.slice(0, v.idx) : [])];
+  const last = moves.length ? labelFrom(moves.length > 1 ? moves.at(-2)!.fen : state.startFen, moves.at(-1)!.san) : "the start";
+  // moveLabel only knows the game's plies; a side-line label is built from its own FEN.
+  const label = v && v.idx > 0 ? `${moveLabel(base + 1, v.moves[0]!.san)}${v.idx > 1 ? ` … ${v.moves[v.idx - 1]!.san}` : ""}` : last;
+  try {
+    const s = await api<Study>("/api/studies", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `${g.white.name} – ${g.black.name}, ${moves.length ? `after ${label}` : "start"}`,
+        startFen: state.startFen,
+        moves: moves.map((m) => m.san),
+        orientation: state.orientation,
+        from: { gameId: g.id, ply: base, label },
+      }),
+    });
+    state.studies.unshift({ ...s, moves: s.moves.length });
+    await openStudy(s.id);
+  } catch (e) {
+    status(`Could not create the board: ${(e as Error).message}`);
+  }
+}
+
+// ---- position editor ----
+
+const START_BOARD = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+const ROLES: PieceRole[] = ["king", "queen", "rook", "bishop", "knight", "pawn"];
+const CASTLE_SQ = { K: ["e1", "h1", "K", "R"], Q: ["e1", "a1", "K", "R"], k: ["e8", "h8", "k", "r"], q: ["e8", "a8", "k", "r"] } as const;
+
+/** Piece letter on a square of a FEN placement ("" if empty). */
+function pieceAt(board: string, sq: string): string {
+  const rank = board.split("/")[8 - Number(sq[1])] ?? "";
+  let file = 0;
+  const target = sq.charCodeAt(0) - 97;
+  for (const ch of rank) {
+    if (/\d/.test(ch)) file += Number(ch);
+    else {
+      if (file === target) return ch;
+      file++;
+    }
+    if (file > target) return "";
+  }
+  return "";
+}
+
+function castlingAllowed(e: Editor, c: keyof Editor["castling"]) {
+  const [k, r, kp, rp] = CASTLE_SQ[c];
+  return pieceAt(e.board, k) === kp && pieceAt(e.board, r) === rp;
+}
+
+function editorFen(e: Editor): string {
+  const castle = (["K", "Q", "k", "q"] as const).filter((c) => e.castling[c] && castlingAllowed(e, c)).join("");
+  return `${e.board} ${e.turn} ${castle || "-"} - 0 1`;
+}
+
+function startEditor(title: string, notes: string, orientation: Color | null) {
+  setMode("study");
+  state.study = null;
+  state.game = null;
+  state.analysis = null;
+  state.variation = null;
+  state.live = null;
+  state.editor = { board: START_BOARD, turn: "w", castling: { K: true, Q: true, k: true, q: true }, tool: null, title, notes, orientation, error: null };
+  state.orientation = orientation ?? "white";
+  setDrawer(false);
+  history.replaceState(null, "", location.pathname);
+  renderGameList();
+  update();
+  renderChat();
+}
+
+function renderEditorBoard() {
+  const e = state.editor!;
+  lastBoardFen = null;
+  cg.set({ animation: { enabled: false } });
+  cg.set({
+    fen: e.board,
+    orientation: state.orientation,
+    turnColor: e.turn === "w" ? "white" : "black",
+    lastMove: undefined,
+    check: false,
+    movable: { free: true, color: "both", showDests: false },
+    draggable: { enabled: e.tool === null, deleteOnDropOff: true },
+    drawable: { autoShapes: [] },
+  });
+  cg.selectSquare(null);
+}
+
+let editorCheckReq = 0;
+async function checkEditor() {
+  const e = state.editor;
+  if (!e) return;
+  const req = ++editorCheckReq;
+  try {
+    const r = await api<{ error: string | null }>("/api/position/check", { method: "POST", body: JSON.stringify({ fen: editorFen(e) }) });
+    if (req !== editorCheckReq || state.editor !== e) return;
+    e.error = r.error?.replace(/^Invalid FEN: /, "") ?? null;
+  } catch (err) {
+    e.error = (err as Error).message;
+  }
+  renderEditorPanel();
+}
+
+/** The board changed (piece dragged, dropped from the palette or off the board). */
+function onEditorChange() {
+  const e = state.editor;
+  if (!e) return;
+  e.board = cg.getFen();
+  renderEditorPanel();
+  checkEditor();
+}
+
+function onEditorSelect(key: Key) {
+  const e = state.editor;
+  if (!e || !e.tool) return;
+  const t = e.tool;
+  const current = cg.state.pieces.get(key);
+  // Clicking a square that already holds the chosen piece removes it again.
+  const same = t !== "delete" && current?.role === t.role && current?.color === t.color;
+  cg.setPieces(new Map([[key, t === "delete" || same ? undefined : { role: t.role, color: t.color }]]));
+  cg.selectSquare(null);
+  onEditorChange();
+}
+
+function setEditorTool(tool: Editor["tool"]) {
+  const e = state.editor;
+  if (!e) return;
+  e.tool = tool;
+  cg.set({ draggable: { enabled: tool === null } });
+  renderEditorPanel();
+}
+
+function loadEditorFen(fen: string) {
+  const e = state.editor;
+  if (!e) return;
+  const [board, turn, castling] = fen.trim().split(/\s+/);
+  if (!board || board.split("/").length !== 8) {
+    e.error = "That FEN does not have 8 ranks.";
+    return renderEditorPanel();
+  }
+  e.board = board;
+  e.turn = turn === "b" ? "b" : "w";
+  const c = castling ?? "-";
+  e.castling = { K: c.includes("K"), Q: c.includes("Q"), k: c.includes("k"), q: c.includes("q") };
+  renderEditorBoard();
+  renderEditorPanel();
+  checkEditor();
+}
+
+function renderEditorPanel() {
+  const e = state.editor;
+  const panel = $("#editor-panel");
+  panel.hidden = !e;
+  if (!e) return;
+  const pieceBtn = (color: Color, role: PieceRole) => {
+    const active = typeof e.tool === "object" && e.tool?.role === role && e.tool.color === color;
+    const piece = document.createElement("piece");
+    piece.className = `${role} ${color}`;
+    const b = el("div", { class: "pc cg-wrap" + (active ? " active" : ""), title: `${color} ${role}: drag onto the board, or click it and then click squares` }, piece);
+    const start = (ev: MouseEvent | TouchEvent) => {
+      ev.preventDefault();
+      setEditorTool({ role, color });
+      cg.dragNewPiece({ role, color }, ev as any, true);
+    };
+    b.addEventListener("mousedown", start);
+    b.addEventListener("touchstart", start, { passive: false });
+    return b;
+  };
+  const tool = (label: string, title: string, value: Editor["tool"], active: boolean) =>
+    el("button", { class: "small tool" + (active ? " active" : ""), title, onClick: () => setEditorTool(value) }, label);
+  const castleBox = (c: keyof Editor["castling"], label: string) => {
+    const ok = castlingAllowed(e, c);
+    const box = el("input", { type: "checkbox", disabled: !ok });
+    box.checked = ok && e.castling[c];
+    box.addEventListener("change", () => {
+      e.castling[c] = box.checked;
+      renderEditorPanel();
+      checkEditor();
+    });
+    return el("label", { class: ok ? "" : "muted" }, box, label);
+  };
+  const turnSel = el("select", {}, el("option", { value: "w" }, "White to move"), el("option", { value: "b" }, "Black to move"));
+  turnSel.value = e.turn;
+  turnSel.addEventListener("change", () => {
+    e.turn = turnSel.value as "w" | "b";
+    checkEditor();
+  });
+  const fenInput = el("input", { class: "fen", spellcheck: "false", title: "Edit or paste a FEN, then press Enter" });
+  fenInput.value = editorFen(e);
+  fenInput.addEventListener("change", () => loadEditorFen(fenInput.value));
+  const reset = (board: string, castle: boolean) => {
+    e.board = board;
+    e.castling = { K: castle, Q: castle, k: castle, q: castle };
+    renderEditorBoard();
+    renderEditorPanel();
+    checkEditor();
+  };
+  panel.replaceChildren(
+    el(
+      "div",
+      { class: "palette" },
+      tool("✋ Move", "Drag pieces around; drag one off the board to remove it", null, e.tool === null),
+      ...ROLES.map((r) => pieceBtn("white", r)),
+      tool("🗑 Remove", "Click pieces on the board to remove them", "delete", e.tool === "delete"),
+    ),
+    el("div", { class: "palette" }, el("span", { style: "width:72px" }), ...ROLES.map((r) => pieceBtn("black", r))),
+    el(
+      "div",
+      { class: "editor-row" },
+      turnSel,
+      el("span", { class: "muted" }, "Castling:"),
+      castleBox("K", "⚪ O-O"),
+      castleBox("Q", "⚪ O-O-O"),
+      castleBox("k", "⚫ O-O"),
+      castleBox("q", "⚫ O-O-O"),
+    ),
+    el(
+      "div",
+      { class: "editor-row" },
+      el("button", { class: "small", onClick: () => reset(START_BOARD, true) }, "Starting position"),
+      el("button", { class: "small", onClick: () => reset("4k3/8/8/8/8/8/8/4K3", false) }, "Kings only"),
+      el("button", { class: "small", onClick: () => reset("8/8/8/8/8/8/8/8", false) }, "Clear"),
+      el("button", { class: "small", onClick: () => ((state.orientation = state.orientation === "white" ? "black" : "white"), renderEditorBoard()) }, "⇅ Flip"),
+    ),
+    el("div", { class: "editor-row" }, fenInput),
+    e.error ? el("div", { class: "c-blunder small" }, e.error) : "",
+    el(
+      "div",
+      { class: "editor-row" },
+      el("span", { class: "spacer" }),
+      el("button", { onClick: cancelEditor }, "Cancel"),
+      el("button", { class: "primary", onClick: finishEditor, disabled: !!e.error }, "Start analysis"),
+    ),
+  );
+}
+
+function cancelEditor() {
+  state.editor = null;
+  setMode("game");
+  state.startFen = new Chess().fen();
+  state.plies = [];
+  state.ply = 0;
+  update();
+  renderChat();
+  setDrawer(true);
+}
+
+async function finishEditor() {
+  const e = state.editor;
+  if (!e) return;
+  try {
+    const s = await api<Study>("/api/studies", {
+      method: "POST",
+      body: JSON.stringify({ title: e.title, notes: e.notes, orientation: e.orientation ?? state.orientation, startFen: editorFen(e) }),
+    });
+    state.editor = null;
+    state.studies.unshift({ ...s, moves: 0 });
+    await openStudy(s.id);
+  } catch (err) {
+    e.error = (err as Error).message;
+    renderEditorPanel();
+  }
+}
+
 // ---------------- dialogs ----------------
 
 function openSettings() {
@@ -1387,23 +2014,21 @@ async function init() {
     movable: { free: false, events: { after: onUserMove } },
     premovable: { enabled: false },
     drawable: { enabled: true },
+    events: {
+      change: () => state.editor && onEditorChange(),
+      select: (key) => state.editor && onEditorSelect(key),
+    },
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((b) =>
     b.addEventListener("click", () => {
       const d = b.dataset.nav!;
-      if (d === "flip") {
-        state.orientation = state.orientation === "white" ? "black" : "white";
-        update();
-      } else nav(d as any);
+      if (d === "flip") flipBoard();
+      else nav(d as any);
     }),
   );
   document.querySelectorAll<HTMLButtonElement>("#source-tabs button").forEach((b) =>
-    b.addEventListener("click", () => {
-      state.filter = b.dataset.src!;
-      document.querySelectorAll("#source-tabs button").forEach((x) => x.classList.toggle("active", x === b));
-      renderGameList();
-    }),
+    b.addEventListener("click", () => showListTab(b.dataset.src!)),
   );
   $("#opt-live").addEventListener("change", update);
   $("#opt-arrows").addEventListener("change", renderBoard);
@@ -1433,6 +2058,18 @@ async function init() {
   $("#btn-newchat").addEventListener("click", newConversation);
   $("#btn-patterns").addEventListener("click", () => ask(PATTERNS_QUESTION));
   $("#btn-newreport").addEventListener("click", openReportDialog);
+  $("#btn-newstudy").addEventListener("click", openStudyDialog);
+  $("#btn-analyse-here").addEventListener("click", analyseFromHere);
+  $("#btn-assess").addEventListener("click", () => ask(ASSESS_QUESTION));
+  $("#study-form").addEventListener("submit", (e) => {
+    const submitter = (e as SubmitEvent).submitter as HTMLButtonElement | null;
+    if (submitter?.value !== "create") return; // Cancel closes the dialog as usual
+    e.preventDefault();
+    submitStudyDialog();
+  });
+  $("#study-form").addEventListener("change", () => {
+    $("#study-fen-row").hidden = readStudyForm().start !== "fen";
+  });
   const rf = $("#report-form") as HTMLFormElement;
   rf.addEventListener("input", previewReport);
   $("#dlg-report").addEventListener("close", () => {
@@ -1465,15 +2102,18 @@ async function init() {
       e.preventDefault();
       return;
     }
-    if (drawerOpen() || state.mode !== "game") return;
+    if (e.key === "n" && !state.editor) {
+      openStudyDialog();
+      e.preventDefault();
+      return;
+    }
+    if (drawerOpen() || state.mode === "report" || state.editor) return;
     if (e.key === "ArrowLeft") nav("prev");
     else if (e.key === "ArrowRight") nav("next");
     else if (e.key === "ArrowUp" || e.key === "Home") nav("start");
     else if (e.key === "ArrowDown" || e.key === "End") nav("end");
-    else if (e.key === "f") {
-      state.orientation = state.orientation === "white" ? "black" : "white";
-      update();
-    } else if (e.key === "Escape") exitVariation();
+    else if (e.key === "f") flipBoard();
+    else if (e.key === "Escape") exitVariation();
     else return;
     e.preventDefault();
   });
@@ -1484,12 +2124,13 @@ async function init() {
   if (!st.claude) notes.push("⚠ `claude` CLI not found: the coach won't work");
   status(notes.join(" · "));
 
-  await Promise.all([loadGames(), loadReports()]);
+  await Promise.all([loadGames(), loadReports(), loadStudies()]);
   update();
   renderChat();
   const [hashId, hashPly] = location.hash.slice(1).split("@");
   const fromHash = decodeURIComponent(hashId ?? "");
   if (fromHash.startsWith("report:") && state.reports.some((r) => r.id === fromHash.slice(7))) openReport(fromHash.slice(7));
+  else if (fromHash.startsWith("study:") && state.studies.some((s) => s.id === fromHash.slice(6))) openStudy(fromHash.slice(6), Number(hashPly) || 0);
   else if (fromHash && state.games.some((g) => g.id === fromHash)) openGame(fromHash, Number(hashPly) || 0);
   else if (!st.config.lichessUser && !st.config.chesscomUser) openSettings();
   else setDrawer(true); // nothing open yet: show the games

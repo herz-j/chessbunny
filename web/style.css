@@ -777,6 +777,103 @@ code {
   border-radius: 3px;
 }
 
+/* ---- analysis boards ---- */
+dialog fieldset.start-choice {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+dialog label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0;
+}
+dialog label.inline input {
+  width: auto !important;
+}
+#study-error:empty {
+  display: none;
+}
+/* While setting up a position, the board column shows only the editor. */
+#board-col.editing .nav,
+#board-col.editing #eval-bar {
+  visibility: hidden;
+}
+#board-col.editing .under-board > :not(#editor-panel) {
+  display: none;
+}
+#editor-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.palette {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.palette .pc {
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background-color: var(--panel-2);
+  background-size: cover;
+  cursor: grab;
+  touch-action: none;
+}
+.palette .pc.active,
+.palette .tool.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent) inset;
+}
+.palette .tool {
+  height: 40px;
+}
+.editor-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.editor-row label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#editor-panel input.fen {
+  flex: 1;
+  min-width: 260px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: 12px ui-monospace, monospace;
+}
+.study-notes {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+  resize: vertical;
+}
+.study-tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -801,4 +898,12 @@ code {
     min-height: 80vh;
     min-width: 0;
   }
+}
+.palette .pc piece {
+  position: static;
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform: none;
+  pointer-events: none;
 }

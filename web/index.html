@@ -27,6 +27,7 @@
         <button id="btn-refresh" class="small" title="Download recent games from Lichess / Chess.com">⟳ Fetch</button>
         <button id="btn-import" class="small">Import PGN</button>
         <button id="btn-newreport" class="small" title="Look for patterns across your recent games">Patterns…</button>
+        <button id="btn-newstudy" class="small" title="Start a new game or set up a position, and discuss it with the coach (n)">New board…</button>
         <button id="btn-drawer-close" class="icon small" aria-label="Close game list">✕</button>
       </div>
       <div class="tabs" id="source-tabs">
@@ -35,6 +36,7 @@
         <button data-src="chesscom">Chess.com</button>
         <button data-src="pgn">PGN</button>
         <button data-src="reports">Reports</button>
+        <button data-src="studies">Boards</button>
       </div>
       <ul id="game-list"></ul>
     </aside>
@@ -52,10 +54,12 @@
           <button data-nav="next" title="Forward (→)">▶</button>
           <button data-nav="end" title="End (↓)">⏭</button>
           <button data-nav="flip" title="Flip board (f)">⇅</button>
+          <button id="btn-analyse-here" class="small" title="Open this position on a new analysis board, to explore it freely and discuss it with the coach">Analyse from here</button>
           <label class="toggle"><input type="checkbox" id="opt-live" /> live engine</label>
           <label class="toggle"><input type="checkbox" id="opt-arrows" checked /> arrows</label>
         </div>
         <div class="under-board">
+          <div id="editor-panel" hidden></div>
           <div id="variation-bar" hidden></div>
           <div id="engine-lines"></div>
           <div id="move-info"></div>
@@ -75,6 +79,7 @@
           <button id="btn-patterns" class="small" hidden>Summarise patterns</button>
           <button id="btn-review" class="small">Review game</button>
           <button id="btn-explain" class="small">Explain this move</button>
+          <button id="btn-assess" class="small" hidden>Assess position</button>
           <button id="btn-newchat" class="small" title="Start a new conversation: earlier messages stay visible, but the coach forgets them">New chat</button>
         </div>
         <div id="chat-log"></div>
@@ -152,6 +157,37 @@
         <menu>
           <button value="cancel" formnovalidate>Cancel</button>
           <button value="create" class="primary" id="btn-create-report">Create report</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-study">
+      <form method="dialog" id="study-form">
+        <h2>New analysis board</h2>
+        <p class="muted small">Play through a fresh game or set up any position, explore it with Stockfish, and talk it through with the coach.</p>
+        <label>Title <input name="title" placeholder="e.g. Isolated queen pawn ideas" autocomplete="off" /></label>
+        <fieldset class="start-choice">
+          <legend>Start from</legend>
+          <label class="inline"><input type="radio" name="start" value="standard" checked /> The starting position</label>
+          <label class="inline"><input type="radio" name="start" value="setup" /> A position I set up on the board</label>
+          <label class="inline"><input type="radio" name="start" value="fen" /> A FEN</label>
+        </fieldset>
+        <label id="study-fen-row" hidden>FEN <input name="fen" placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" autocomplete="off" spellcheck="false" /></label>
+        <label
+          >View the board as
+          <select name="orientation">
+            <option value="">Side to move</option>
+            <option value="white">White</option>
+            <option value="black">Black</option>
+          </select>
+        </label>
+        <label>What do you want to look at? <span class="muted small">(optional, the coach sees this)</span>
+          <textarea name="notes" rows="4" placeholder="e.g. I keep getting this structure as Black. What are the plans for both sides?"></textarea>
+        </label>
+        <p id="study-error" class="c-blunder small"></p>
+        <menu>
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="create" class="primary" id="btn-create-study">Create</button>
         </menu>
       </form>
     </dialog>

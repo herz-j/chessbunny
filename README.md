@@ -5,6 +5,7 @@ A local, private alternative to AI game-review sites. **Stockfish** does all the
 - Pull your games from **Lichess** and **Chess.com**, or import PGN files
 - Full Stockfish review: accuracy, inaccuracies (?!), mistakes (?) and blunders (??), an eval graph, the best move, and the line that punishes each mistake
 - Board UI: step through the game, drag pieces to try side lines, live multi-line engine
+- **Analysis boards**: start a fresh game, paste a FEN, set up any position with the piece editor, or click *Analyse from here* in a game, then play through ideas with a live engine and discuss them with the coach
 - **Coach chat** next to the board, which runs `claude -p` with chessbunny's chess tools
 - **MCP server**, so you can also talk about your games directly in Claude Code (or Claude Desktop)
 
@@ -24,7 +25,10 @@ bun run dev        # http://localhost:3737
 Open **Settings**, enter your Lichess and/or Chess.com username, then click **Fetch games**.
 Opening a game starts the Stockfish review automatically. Results are cached in `data/analysis/`.
 
-Keys: `←` `→` step through moves, `↑` `↓` jump to the start or end, `f` flips the board, `Esc` leaves a side line.
+To explore your own ideas, open **☰ → New board…** (or press `n`). Analysis boards are listed under **☰ → Boards** and saved in `data/studies/`.
+On a board, moves played at the end extend the main line; a different move earlier starts a side line, which **Make main line** keeps.
+
+Keys: `n` new analysis board, `←` `→` step through moves, `↑` `↓` jump to the start or end, `f` flips the board, `Esc` leaves a side line.
 
 ## Use it from Claude Code (MCP)
 
@@ -53,6 +57,7 @@ src/core/engine.ts     UCI client for the Stockfish binary
 src/core/analysis.ts   game review (Lichess win% model for classification and accuracy)
 src/core/games.ts      Lichess and Chess.com APIs, PGN import, local store (data/games.json)
 src/core/report.ts     compact text versions of reviews for Claude
+src/core/studies.ts    analysis boards (custom positions + main line) and their coach context
 src/mcp.ts             MCP server (stdio)
 src/claude.ts          runs `claude -p` with the MCP server, and streams the answer
 src/server.ts          Bun web server and API

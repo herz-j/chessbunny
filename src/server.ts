@@ -2,14 +2,14 @@
 // Local web UI + JSON API.  Run: bun run dev   (http://localhost:3737)
 
 import index from "../web/index.html";
-import { Chess } from "chess.js";
 import { loadConfig, saveConfig, ensureDataDirs, type Config } from "./core/config.ts";
 import { getGame, importPgn, listGames, refreshGames, userColor } from "./core/games.ts";
 import { analysePosition, getOrAnalyse, loadAnalysis } from "./core/analysis.ts";
 import { getEngine, shutdownEngines } from "./core/engine.ts";
 import { gameHeader, moveDetail, moveLabel, reviewText } from "./core/report.ts";
 import { askClaude, claudeAvailable } from "./claude.ts";
-import { loadChat, resetChat, saveChat, type Chat, type ChatEntry } from "./core/chats.ts";
+import { deleteChat, loadChat, resetChat, saveChat, type Chat, type ChatEntry } from "./core/chats.ts";
+import { checkPosition, createStudy, deleteStudy, listStudies, loadStudy, studyText, updateStudy } from "./core/studies.ts";
 import { createReport, describeFilter, listReports, loadReport, reportText, selectGames, type ReportFilter } from "./core/reports.ts";
 
 await ensureDataDirs();
@@ -215,14 +215,57 @@ const server = Bun.serve({
       },
     },
 
-    "/api/eval": {
+    "/api/studies": {
+      async GET() {
+        return json(await listStudies());
+      },
       async POST(req) {
-        const { fen, multipv = 3, depth = 20 } = (await req.json()) as { fen: string; multipv?: number; depth?: number };
         try {
-          new Chess(fen);
+          return json(await createStudy((await req.json()) as any));
         } catch (e) {
           return json({ error: (e as Error).message }, 400);
         }
+      },
+    },
+
+    "/api/studies/:id": {
+      async GET(req) {
+        const s = await loadStudy(id(req));
+        return s ? json(s) : json({ error: "not found" }, 404);
+      },
+      async PUT(req) {
+        const s = await updateStudy(id(req), (await req.json()) as any);
+        return s ? json(s) : json({ error: "not found" }, 404);
+      },
+      async DELETE(req) {
+        await deleteStudy(id(req));
+        await deleteChat(`study:${id(req)}`);
+        return json({ ok: true });
+      },
+    },
+
+    "/api/studies/:id/chat": {
+      async GET(req) {
+        return json(await loadChat(`study:${id(req)}`));
+      },
+      async DELETE(req) {
+        return json(await resetChat(`study:${id(req)}`));
+      },
+    },
+
+    "/api/position/check": {
+      async POST(req) {
+        const { fen } = (await req.json()) as { fen: string };
+        return json({ error: checkPosition(String(fen ?? "")) });
+      },
+    },
+
+    "/api/eval": {
+      async POST(req) {
+        const { fen, multipv = 3, depth = 20 } = (await req.json()) as { fen: string; multipv?: number; depth?: number };
+        // A position Stockfish can't handle (no king, side not to move in check…) could hang or crash it.
+        const bad = checkPosition(String(fen ?? ""));
+        if (bad) return json({ error: bad }, 400);
         // Only the latest position matters: cut short whatever search is running.
         (await getEngine("interactive")).stop();
         return json({ fen, lines: await analysePosition(fen, { multipv, depth, purpose: "interactive" }) });
@@ -234,6 +277,7 @@ const server = Bun.serve({
         const body = (await req.json()) as {
           gameId?: string;
           reportId?: string;
+          studyId?: string;
           question: string;
           ply?: number;
           variation?: { fromPly: number; moves: string[]; fen: string };
@@ -254,6 +298,14 @@ const server = Bun.serve({
             );
           parts.push("", `User's question: ${body.question}`);
           return streamAnswer(req, key, chat, body.question, parts.join("\n"));
+        }
+        if (body.studyId) {
+          const s = await loadStudy(body.studyId);
+          if (!s) return json({ error: "not found" }, 404);
+          const key = `study:${s.id}`;
+          const chat = await loadChat(key);
+          const context = studyText(s, { first: !chat.sessionId, ply: body.ply, variation: body.variation });
+          return streamAnswer(req, key, chat, body.question, `${context}\n\nUser's question: ${body.question}`);
         }
         const g = body.gameId ? await getGame(body.gameId) : undefined;
         if (!g) return json({ error: "not found" }, 404);

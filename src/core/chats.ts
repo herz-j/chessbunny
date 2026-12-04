@@ -3,7 +3,7 @@
 // so older answers stay visible but are no longer in Claude's context.
 
 import { join } from "node:path";
-import { mkdir } from "node:fs/promises";
+import { mkdir, unlink } from "node:fs/promises";
 import { DATA_DIR } from "./config.ts";
 
 export type ChatEntry =
@@ -38,4 +38,8 @@ export async function resetChat(gameId: string): Promise<Chat> {
   if (last && last.role !== "divider") chat.entries.push({ role: "divider", at: new Date().toISOString() });
   await saveChat(gameId, chat);
   return chat;
+}
+
+export async function deleteChat(gameId: string) {
+  await unlink(file(gameId)).catch(() => {});
 }
