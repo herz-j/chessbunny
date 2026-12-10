@@ -678,6 +678,27 @@ main {
   font-size: 15.5px;
   margin: 0.8em 0 0.3em;
 }
+.msg .chatline {
+  display: inline;
+  font: inherit;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 5px;
+  padding: 0 6px;
+  margin: 0 1px;
+  cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.msg .chatline:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.msg .chatline:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
 .chat-divider {
   display: flex;
   align-items: center;

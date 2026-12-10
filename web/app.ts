@@ -789,12 +789,97 @@ function update() {
 
 // ---------------- chat ----------------
 
+const escAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
 marked.use({
   renderer: {
     // Never render raw HTML from model output.
     html: ({ text }) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;"),
   },
+  extensions: [
+    {
+      // The coach writes playable lines as [[5.Bb3 d6 6.d4]] or [[<FEN> | 23...Nf5 24.g3]] (see COACH_PROMPT).
+      name: "chessline",
+      level: "inline",
+      start: (src: string) => src.indexOf("[["),
+      tokenizer(src: string) {
+        const m = /^\[\[([^\[\]\n]+)\]\]/.exec(src);
+        if (!m) return;
+        const body = m[1]!;
+        const bar = body.lastIndexOf("|");
+        const fen = bar >= 0 ? body.slice(0, bar).trim() : "";
+        const moves = (bar >= 0 ? body.slice(bar + 1) : body).trim();
+        if (!moves) return;
+        return { type: "chessline", raw: m[0], fen, moves };
+      },
+      renderer: (t: any) =>
+        `<button type="button" class="chatline" data-moves="${escAttr(t.moves)}" data-fen="${escAttr(t.fen)}" title="Show this line on the board">▶ ${escAttr(t.moves)}</button>`,
+    },
+  ],
 });
+
+/** Parse a line as the coach writes it ("5.Bb3 d6 6.d4 Nxd4 8.Qxd4?? c5") into bare SAN, plus the move number it starts at. */
+function parseChatLine(text: string): { sans: string[]; start: { move: number; side: "w" | "b" } | null } {
+  const head = /^\s*(\d+)\s*(\.\.\.|…|\.)/.exec(text);
+  const start = head ? { move: Number(head[1]), side: head[2] === "." ? ("w" as const) : ("b" as const) } : null;
+  const sans = text
+    .replace(/(?<![A-Za-z0-9])\d+\s*(\.\.\.|…|\.)/g, " ")
+    .split(/[\s,]+/)
+    .map((s) => s.replace(/[.,;:]+$/, "").replace(/[!?+#]+$/, "").replace(/^0-0-0$/, "O-O-O").replace(/^0-0$/, "O-O"))
+    .filter((s) => s && !/^(1-0|0-1|1\/2-1\/2|½-½|\*)$/.test(s));
+  return { sans, start };
+}
+
+/** The moves from the start position to the position shown on the board. */
+function currentPath(): Ply[] {
+  const v = state.variation;
+  return v ? [...state.plies.slice(0, v.fromPly), ...v.moves.slice(0, v.idx)] : state.plies.slice(0, state.ply);
+}
+
+const samePosition = (a: string, b: string) => a.split(" ").slice(0, 4).join(" ") === b.split(" ").slice(0, 4).join(" ");
+
+/**
+ * Play a line from the coach on the board. It starts from the given FEN, or else from the position where it is legal
+ * (and matches its move number): the shown position first, then the side line, then the main line nearest to here.
+ * Moves already on the main line are stepped through; the rest becomes a side line.
+ */
+function playChatLine(text: string, fen: string) {
+  if (state.mode === "report" || state.editor) return status("Open the game to see this line on the board.");
+  const { sans, start } = parseChatLine(text);
+  if (!sans.length) return;
+  const fenAt = (path: Ply[]) => (path.length ? path[path.length - 1]!.fen : state.startFen);
+
+  const anchors: Ply[][] = [currentPath()];
+  const v = state.variation;
+  if (v) for (let i = 0; i <= v.moves.length; i++) anchors.push([...state.plies.slice(0, v.fromPly), ...v.moves.slice(0, i)]);
+  const here = v ? v.fromPly : state.ply;
+  const mainPlies = Array.from({ length: state.plies.length + 1 }, (_, i) => i).sort((a, b) => Math.abs(a - here) - Math.abs(b - here));
+  for (const i of mainPlies) anchors.push(state.plies.slice(0, i));
+
+  let best: { path: Ply[]; line: Ply[]; score: number } | null = null;
+  for (const path of anchors) {
+    const at = fenAt(path);
+    if (fen && !samePosition(fen, at)) continue;
+    const line = playLine(at, sans);
+    if (!line.length) continue;
+    const [, side, , , , moveNo] = at.split(" ");
+    const numberOk = !start || (start.side === side && start.move === Number(moveNo));
+    const score = (line.length === sans.length ? 1000 : line.length) * 2 + (numberOk ? 1 : 0);
+    if (!best || score > best.score) best = { path, line, score };
+  }
+  if (!best) return status(fen ? "This line starts from a position that is not on the board." : "This line can't be played from any position on the board.");
+
+  const target = [...best.path, ...best.line];
+  let k = 0;
+  while (k < target.length && k < state.plies.length && target[k]!.uci === state.plies[k]!.uci) k++;
+  const first = best.path.length + 1; // show the line's first move
+  if (k === target.length) goPly(first);
+  else {
+    state.variation = { fromPly: k, moves: target.slice(k), idx: Math.max(1, first - k) };
+    update();
+  }
+  status(best.line.length < sans.length ? `Only the first ${best.line.length} moves of this line are legal here.` : "");
+}
 
 function chatFor(id: string): ChatMsg[] {
   let c = state.chats.get(id);
@@ -870,6 +955,10 @@ function renderChat() {
       if (m.role === "user") return el("div", { class: "msg user" }, m.text);
       const body = el("div", { class: "md" + (m.pending ? " typing" : "") });
       body.innerHTML = marked.parse(m.text || (m.pending ? "" : "…"), { async: false }) as string;
+      for (const b of body.querySelectorAll<HTMLButtonElement>("button.chatline")) {
+        if (isReport) b.disabled = true;
+        else b.onclick = () => playChatLine(b.dataset.moves ?? "", b.dataset.fen ?? "");
+      }
       return el(
         "div",
         { class: "msg assistant" },
