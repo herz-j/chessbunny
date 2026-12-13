@@ -11,6 +11,8 @@ export const ANALYSIS_DIR = join(DATA_DIR, "analysis");
 export interface Config {
   lichessUser: string;
   chesscomUser: string;
+  /** Personal Lichess API token, for the opening explorer (falls back to $LICHESS_TOKEN). Never sent to the browser. */
+  lichessToken: string;
   /** Search depth per position for full-game reviews. */
   depth: number;
   /** Search depth for games analysed in bulk for a pattern report (lower = faster; a game opened later keeps it until re-analysed). */
@@ -27,6 +29,7 @@ export interface Config {
 const defaults: Config = {
   lichessUser: "",
   chesscomUser: "",
+  lichessToken: "",
   depth: 16,
   batchDepth: 12,
   maxMsPerPosition: 2500,
@@ -65,4 +68,12 @@ export async function saveConfig(patch: Partial<Config>): Promise<Config> {
   }
   await Bun.write(CONFIG_FILE, JSON.stringify(saved, null, 2));
   return { ...defaults, ...saved };
+}
+
+/** What the web UI gets: the config without secrets. */
+export type PublicConfig = Omit<Config, "lichessToken"> & { lichessTokenSet: boolean };
+
+export function publicConfig(cfg: Config): PublicConfig {
+  const { lichessToken, ...rest } = cfg;
+  return { ...rest, lichessTokenSet: !!(lichessToken || process.env.LICHESS_TOKEN) };
 }

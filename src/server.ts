@@ -2,7 +2,7 @@
 // Local web UI + JSON API.  Run: bun run dev   (http://localhost:3737)
 
 import index from "../web/index.html";
-import { loadConfig, saveConfig, ensureDataDirs, type Config } from "./core/config.ts";
+import { loadConfig, saveConfig, ensureDataDirs, publicConfig, type Config } from "./core/config.ts";
 import { getGame, importPgn, listGames, refreshGames, userColor } from "./core/games.ts";
 import { analysePosition, getOrAnalyse, loadAnalysis } from "./core/analysis.ts";
 import { getEngine, shutdownEngines } from "./core/engine.ts";
@@ -98,7 +98,7 @@ const server = Bun.serve({
         } catch (e) {
           engineError = (e as Error).message;
         }
-        return json({ config, engine, engineError, claude: claudeAvailable() });
+        return json({ config: publicConfig(config), engine, engineError, claude: claudeAvailable() });
       },
     },
 
@@ -108,9 +108,11 @@ const server = Bun.serve({
         const allowed: (keyof Config)[] = ["lichessUser", "chesscomUser", "depth", "batchDepth", "claudeModel"];
         const patch: Partial<Config> = {};
         for (const k of allowed) if (k in body) (patch as any)[k] = body[k];
+        // The token is write-only: empty keeps the stored one, "-" removes it.
+        if (typeof body.lichessToken === "string" && body.lichessToken.trim()) patch.lichessToken = body.lichessToken.trim() === "-" ? "" : body.lichessToken.trim();
         if (patch.depth !== undefined) patch.depth = Math.max(8, Math.min(30, Number(patch.depth) || 16));
         if (patch.batchDepth !== undefined) patch.batchDepth = Math.max(8, Math.min(30, Number(patch.batchDepth) || 12));
-        return json(await saveConfig(patch));
+        return json(publicConfig(await saveConfig(patch)));
       },
     },
 

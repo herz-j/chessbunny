@@ -95,6 +95,8 @@
         <h2>Settings</h2>
         <label>Lichess username <input name="lichessUser" autocomplete="off" /></label>
         <label>Chess.com username <input name="chesscomUser" autocomplete="off" /></label>
+        <label>Lichess API token <input name="lichessToken" type="password" autocomplete="off" /></label>
+        <p class="muted small">Lets the coach use the Lichess games database in the opening explorer (the masters database works without it). Create a personal token without any scopes at <a href="https://lichess.org/account/oauth/token" target="_blank" rel="noopener">lichess.org/account/oauth/token</a>. Stored locally in <code>data/config.json</code>.</p>
         <label>Review depth <input name="depth" type="number" min="8" max="30" /></label>
         <p class="muted small">Depth 16 takes ~1 min per game on most machines; higher = slower but more precise.</p>
         <label>Pattern report depth <input name="batchDepth" type="number" min="8" max="30" /></label>

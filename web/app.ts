@@ -10,7 +10,7 @@ import "chessground/assets/chessground.cburnett.css";
 import type { GameAnalysis, MoveAnalysis, PositionLine, SideSummary } from "../src/core/analysis.ts";
 import type { Game } from "../src/core/games.ts";
 import type { Score } from "../src/core/engine.ts";
-import type { Config } from "../src/core/config.ts";
+import type { PublicConfig as Config } from "../src/core/config.ts";
 import type { BatchProgress, Report, ReportFilter, ReportListItem } from "../src/core/reports.ts";
 import type { Example } from "../src/core/patterns.ts";
 import type { Study, StudyListItem } from "../src/core/studies.ts";
@@ -2049,6 +2049,9 @@ function openSettings() {
   (f.elements.namedItem("depth") as HTMLInputElement).value = String(cfg.depth);
   (f.elements.namedItem("batchDepth") as HTMLInputElement).value = String(cfg.batchDepth);
   (f.elements.namedItem("claudeModel") as HTMLInputElement).value = cfg.claudeModel;
+  const token = f.elements.namedItem("lichessToken") as HTMLInputElement;
+  token.value = "";
+  token.placeholder = cfg.lichessTokenSet ? "set (leave empty to keep, - to remove)" : "not set";
   ($("#dlg-settings") as HTMLDialogElement).showModal();
 }
 
@@ -2057,7 +2060,7 @@ async function saveSettings() {
   const get = (n: string) => (f.elements.namedItem(n) as HTMLInputElement).value.trim();
   state.config = await api<Config>("/api/config", {
     method: "PUT",
-    body: JSON.stringify({ lichessUser: get("lichessUser"), chesscomUser: get("chesscomUser"), depth: Number(get("depth")), batchDepth: Number(get("batchDepth")), claudeModel: get("claudeModel") }),
+    body: JSON.stringify({ lichessUser: get("lichessUser"), chesscomUser: get("chesscomUser"), depth: Number(get("depth")), batchDepth: Number(get("batchDepth")), claudeModel: get("claudeModel"), lichessToken: get("lichessToken") }),
   });
   await loadGames(); // user colours may have changed
 }

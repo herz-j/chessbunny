@@ -49,6 +49,10 @@ Then ask things like *"review my last chess.com game"* or *"what are my recurrin
 | `analyze_line` | Plays a sequence of moves and evaluates after each one, to check "what if" ideas |
 | `analyze_pgn` | Imports a pasted PGN and reviews it |
 | `get_player_stats` | Patterns across your analysed games: per-phase errors, openings, blunders |
+| `opening_explorer` | Opening theory and statistics from the Lichess Opening Explorer (masters, Lichess by rating, or one player's games) |
+| `get_master_game` | PGN of a game from the masters database |
+
+The masters database works as is. The Lichess and player databases need a personal Lichess API token (no scopes): create one at [lichess.org/account/oauth/token](https://lichess.org/account/oauth/token) and enter it in **Settings**, or set `LICHESS_TOKEN`. Answers are cached in `data/explorer/`.
 
 ## How it works
 
@@ -57,6 +61,7 @@ src/core/engine.ts     UCI client for the Stockfish binary
 src/core/analysis.ts   game review (Lichess win% model for classification and accuracy)
 src/core/games.ts      Lichess and Chess.com APIs, PGN import, local store (data/games.json)
 src/core/report.ts     compact text versions of reviews for Claude
+src/core/explorer.ts   Lichess Opening Explorer client (cached)
 src/core/studies.ts    analysis boards (custom positions + main line) and their coach context
 src/mcp.ts             MCP server (stdio)
 src/claude.ts          runs `claude -p` with the MCP server, and streams the answer

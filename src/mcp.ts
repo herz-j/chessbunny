@@ -13,6 +13,7 @@ import { analysePosition, formatScore, getOrAnalyse, loadAnalysis } from "./core
 import { computePatterns, patternsText, type PatternInput } from "./core/patterns.ts";
 import { gameHeader, gameListLine, moveDetail, reviewText } from "./core/report.ts";
 import { shutdownEngines } from "./core/engine.ts";
+import { RATINGS, SPEEDS, explore, explorerText, masterGamePgn, positionAfter, type ExplorerQuery } from "./core/explorer.ts";
 
 const server = new McpServer({ name: "chessbunny", version: "0.1.0" });
 
@@ -185,6 +186,61 @@ server.registerTool(
     }
     if (!rows.length) return text(`None of the ${games.length} most recent games has been analysed yet. Analyse some with get_game_review first.`);
     return text(`Analysed games considered: ${rows.length} (of ${games.length} recent)\n\n${patternsText(computePatterns(rows))}`);
+  },
+);
+
+server.registerTool(
+  "opening_explorer",
+  {
+    description:
+      "Opening theory and practice from the Lichess Opening Explorer: which moves are played from a position, how often, how they score, the opening's ECO name, and notable games. " +
+      'db "masters" = over-the-board games of 2200+ players (what theory plays); "lichess" = online games, filterable by rating and speed (what people at a given level play, which traps work); ' +
+      '"player" = one Lichess user\'s own games with one colour. Give the position as a FEN, as moves from the start position, or both (moves played from the FEN). ' +
+      "Use this before explaining an opening or judging an opening move, instead of working out theory from scratch.",
+    inputSchema: {
+      fen: z.string().optional().describe("Starting position (default: the initial position)"),
+      moves: z.array(z.string()).max(60).optional().describe('Moves (SAN like "e4" or UCI like "e2e4") played from the FEN'),
+      db: z.enum(["masters", "lichess", "player"]).default("masters"),
+      ratings: z.array(z.number().int()).optional().describe(`lichess db: rating buckets (lower bounds) from ${RATINGS.join(", ")}; e.g. [1600, 1800] for 1600-1999`),
+      speeds: z.array(z.enum(SPEEDS)).optional().describe("lichess / player db: time controls (default all)"),
+      player: z.string().optional().describe("player db: Lichess username (default: the user's own)"),
+      color: z.enum(["white", "black"]).optional().describe("player db: the player's colour (default white)"),
+      since: z.number().int().min(1952).optional().describe("masters db: only games from this year on"),
+      max_moves: z.number().int().min(1).max(30).default(12),
+      top_games: z.number().int().min(0).max(15).default(4),
+    },
+  },
+  async ({ fen, moves, db, ratings, speeds, player, color, since, max_moves, top_games }) => {
+    let pos: string;
+    try {
+      pos = positionAfter(fen, moves);
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+    if (db === "player") player ||= (await loadConfig()).lichessUser;
+    if (db === "player" && !player) return fail("No player given and no Lichess username set in Settings.");
+    if (ratings?.some((r) => !(RATINGS as readonly number[]).includes(r))) return fail(`ratings must be from ${RATINGS.join(", ")}`);
+    const q: ExplorerQuery = { db, fen: pos, ratings, speeds, player, color, since, moves: max_moves, topGames: top_games };
+    try {
+      return text(`FEN: ${pos}\n${explorerText(q, await explore(q))}`);
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  },
+);
+
+server.registerTool(
+  "get_master_game",
+  {
+    description: "Full PGN of a game from the opening explorer's masters database, by the id it shows. Use it to show a model game for an opening or structure.",
+    inputSchema: { id: z.string().describe("8-character game id from opening_explorer (masters db)") },
+  },
+  async ({ id }) => {
+    try {
+      return text(await masterGamePgn(id));
+    } catch (e) {
+      return fail((e as Error).message);
+    }
   },
 );
 
